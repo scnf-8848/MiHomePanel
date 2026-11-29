@@ -482,19 +482,48 @@ RTSP 会话**：
 | 音轨格式 | `audio, recvonly, OPUS/48000/2`，Qt 解出来是 `48000Hz 2ch Float` |
 | 能不能解 | 一路 8 秒收到 **121 个**音频 buffer（`QAudioBufferOutput` 为证） |
 | `hasAudio()` 何时为真 | `LoadingMedia=False → LoadedMedia=True`，**必须挂 `mediaStatusChanged`** |
-| 开音频拖不拖首帧 | 3.96s vs 3.92s，噪声级差异（`probe()` 是视频一到就返回） |
+| 开音频拖不拖首帧 | ~~3.96s vs 3.92s，噪声级差异~~ **这个结论 2026-11-29 被推翻，见下** |
 | 关掉音轨（`audio=0`） | 轨道只剩 `video, recvonly, H265`，`hasAudio()` 全程 False |
 
 同一个 medias 里还会有一条 `audio, sendonly, OPUS/48000/2`：那是 go2rtc 默认挂上的
 **对讲（backchannel）声明**，不是这台摄像头在发音频。本程序不碰它（只收），看到它
 不必以为是 bug。
 
-于是实现只有三处：
+#### 更正：音轨确实拖慢首帧（2026-11-29）
 
-- `_ensure_player`：建 `QAudioOutput`，音量固定 1.0，`player.setAudioOutput()`
-- 喇叭键：`_RoundButton` 新增喇叭图标（静音加一道斜线），显隐看 `hasAudio()`
-- 禁音：`audio_out.setMuted()`，**不重建流**——关掉音轨要重建 producer、重新等一个
-  GOP，点一下喇叭要等 4 秒就太蠢了
+上面那行"3.96s vs 3.92s"是**实验不够灵敏**时得出的错结论。当时的对照组是
+`audio=0`（摄像头根本不发音频），两组首帧都被"等一个 GOP"主导（3.9 s 上下、
+相位随机 ±1 s），0.8 s 的差异被波动盖住了。
+
+换成"同一个 producer，只换 consumer 要哪条轨"再量，差异就出来了（局域网、
+`scripts/probe_camera_carrier.py`，正序/倒序各跑一遍）：
+
+| consumer 订阅 | 首帧均值 |
+| --- | --- |
+| 全部（`rtsp://…/cam_x`） | **2.37 s** |
+| 只要视频（`?video`） | **1.59 s** |
+
+原因是 ffmpeg 的 `avformat_find_stream_info` 要等**每一路流**都拿到首包才返回，
+而这台设备的 OPUS 音轨比视频包晚到 0.5–0.9 s。所以不是"音频占带宽"，是
+"播放器在等音频"。
+
+于是实现改成**分轨**（`ui/camera_view.py`）：
+
+- 主播放器 `?video`；点喇叭时才起旁路 `QMediaPlayer` 订阅 `?audio`（同一个 producer，
+  不额外占观看位），实测 0.06–0.12 s 出声、画面一帧不重连；
+- 静音时旁路不存在；暂停时一起暂停；停播 / 换承载面按既有规则处理；
+- 喇叭的显隐不再看 `hasAudio()`（主播放器没有音轨，恒为假），改看 `_audio_ok`：
+  默认认为有，旁路真报错才收起。
+
+于是实现（2026-11-29 起是**分轨版**，不是一条流里带音轨）：
+
+- `_ensure_player`：建 `QAudioOutput`、音量固定 1.0。主播放器只订阅视频轨，所以这个
+  输出其实不出声——留着是为了换承载面（`take_playback` 要搬它）和旧会话兼容
+- 旁路：`_ensure_side_audio()` 建第二个 `QMediaPlayer` 订阅 `?audio`、不设 videoSink；
+  `_drop_side_audio()` 停掉并销毁。只在**非静音且已在播**时才建
+- 喇叭键：`_RoundButton` 的喇叭图标（静音加一道斜线），显隐看 `_audio_ok`
+- 静音 = 把旁路整个扔掉（不是 `setMuted`）；取消静音 = 重新建，0.06–0.12 s 出声。
+  这样静音时不多一个解码器、不多一条本地 RTSP 连接
 
 几个刻意的选择：
 
@@ -510,11 +539,13 @@ RTSP 会话**：
   出现条件——用户学到「这里的键悬停才出」，然后发现有一个不遵守，就会在别处找不到暂停；
   常驻的键还一直挡着画面。整排一起进、一起退，位置靠 `_place_buttons` 按「这套键里会
   出现哪些」算好，所以显隐不会让剩下的键横跳。键内再按语义各让一步：暂停键只在
-  `playing` 出现（已暂停时中央已经是播放键），喇叭只在真有音轨时出现
+  `playing` 出现（已暂停时中央已经是播放键），喇叭按 `_audio_ok` 出现（默认认为有，
+  旁路报错才收起）
 - **三个小键同尺寸**（`_SIDE_BTN` / `_SIDE_BTN_COMPACT`，30 与 34）。26/30/34 混排会
   让人觉得它们权重不同，也让这一排像随手摆的；中央播放键是主操作，才故意大一号
-- **`take_playback` 把 `audio_out` 一起搬**。它是独立的 QObject，不搬的话声音留在旧控件
-  上，新控件按静音键改的却是自己那个没人用的设备
+- **`take_playback` 把 `audio_out` 和旁路播放器一起搬**（`side_player` / `side_out` /
+  `audio_ok`）。它们都是独立 QObject，不搬的话声音留在旧控件上、新控件以为自己静音了；
+  搬漏一个就是「换窗口后没声音」
 - 没有音轨（设备没麦克风 / `MIHOME_CAMERA_AUDIO=0`）时按钮直接不出现，不做一个
   点了没反应的按钮
 

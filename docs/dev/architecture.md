@@ -560,13 +560,15 @@ scripts/
   verify_camera_ptz_ui.py 真机端到端：详情页里按住方向盘 → 指令真被 go2rtc 受理、松手停、控件排在画面下方（需自建构建 + 在线摄像头）
   verify_camera_ptz_popout.py 独立窗口的方向盘：两种形态尺寸 / 四角真的透出去（读像素）/ 贴画面左下角 / 缩放跟随 / 状态驱动显隐 / 关窗停手 / 关掉再打开（40 项，离屏）
   verify_camera_ptz_popout_ui.py 真机端到端：独立窗口里点一下方向盘 → 只发一条、「上」、go2rtc 受理；位置贴画面左下（需自建构建 + 在线摄像头）
-  verify_camera_audio.py 摄像头声音：声音不进偏好文件 / `audio` 参数开关 / 每次开播回到静音 / 右下角整排显隐规则 / 三键同尺寸 / 点喇叭不碰播放器 / 搬会话连输出设备一起走（离屏，不联网）
+  verify_camera_audio.py 摄像头声音：声音不进偏好文件 / `audio` 参数开关 / 每次开播回到静音 / 右下角整排显隐规则 / 三键同尺寸 / **视频与音频分轨**（`?video` + `?audio` 旁路：建哪儿、拆哪儿、暂停跟随、四条停播路径、handoff 一起搬、报错只收喇叭）/ 搬会话连输出设备一起走（离屏，不联网）
   verify_camera_handback.py 会话交还：关掉详情页后会话搬回卡片（同一播放器、帧号连续）/ 结束通知唤醒 MOVED 卡 / 易主判定（离屏，不联网）
   verify_camera_card_return.py 真机端到端：卡片播 → 双击进详情 → 关掉 → 卡片继续播（走主窗口真正那条路径，需登录 + 在线摄像头）
   verify_camera_popout.py 摄像头独立窗口：按钮可见性 / 搬窗口不重连（同一播放器、帧号连续） / 收回原位 / 右下角缩放 / 与遮罩点击的边界（67 项，离屏）
   shot_camera.py     摄像头详情页截图：就绪态、播放态、闲置释放、错误态（4 张）
   shot_camera_popout.py 独立窗口截图：方向盘常态 / 悬停两张（核对半透明与大小）
-  probe_camera_audio.py 音频探针（真机）：流里有没有音轨 / Qt 能不能解出音频 buffer / 开音频是否拖慢首帧（`--audio 0` 是对照组）
+  probe_camera_audio.py 音频探针（真机）：流里有没有音轨 / Qt 能不能解出音频 buffer / 开音频是否拖慢首帧（`--audio 0` 是对照组；注意 11-10 那轮结论"不影响"已被 11-29 推翻——两组都被等 GOP 主导，实验不够灵敏）
+  probe_camera_carrier.py 承载方式对比（真机）：RTSP 全要 / `?video` / fMP4 over HTTP / MPEG-TS over HTTP 的首帧与音轨（结论：`?video` 快 0.8 s，TS 在 Qt 上多半 `NoMedia`，fMP4 没音轨）
+  probe_camera_split.py 端到端（真机）：CameraView 首帧 + 点喇叭后旁路出声的时刻，顺带证明画面没重连
   measure_camera_startup.py 首帧计时：把 5–7 秒拆成进程启动 / 云端换票 / 握手 / 等 IDR / 解码
   measure_camera_coldstart.py 冷启动首帧对比：--binary 指到不同 go2rtc 构建（官方 5.3 s / 补丁版 2.2 s）
   measure_app_play.py 走真实详情页点播放计时，--lane lan/remote/keep 分通道对照（局域网 2.1 s / 中继 4.2 s）

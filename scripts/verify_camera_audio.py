@@ -6,9 +6,13 @@
 1. **偏好**：``camera_muted`` 存取、老文件没有这个键时默认静音、坏数据不把声音打开；
 2. **取流参数**：``_stream_url`` 默认不写 ``audio``（= 开），
    ``MIHOME_CAMERA_AUDIO=0`` 才写 ``&audio=0``；跨网分支不再写死关掉，且保留 ``transport=udp``；
-3. **控件**：默认静音、喇叭只在有音轨时出现、右下角整排**共用一条显隐规则**、
-   三个键同尺寸、点击只动输出设备不碰播放器、选择会交给 saver 落盘、三键不重叠不出界；
-4. **搬会话**：``take_playback`` / ``adopt_playback`` 把 audio_out 与静音状态一起带走。
+3. **控件**：默认静音、右下角整排**共用一条显隐规则**、三个键同尺寸、
+   点击只动输出设备不碰视频播放器、选择会交给 saver 落盘、三键不重叠不出界；
+4. **视频 / 音频分轨**（2026-11-29 起）：主播放器只订阅 ``?video``，声音由旁路
+   播放器订阅 ``?audio``；静音不带旁路、取消静音才建、停播必清、换承载面跟着走、
+   旁路报错只收喇叭键不影响画面；
+5. **搬会话**：``take_playback`` / ``adopt_playback`` 把 audio_out、旁路播放器与
+   静音状态一起带走。
 
 真实出声不在这里验（离屏环境没有扬声器）：能出声的硬证据是
 ``scripts/probe_camera_audio.py`` 里 ``QAudioBufferOutput`` 收到的音频 buffer。
@@ -40,6 +44,9 @@ from mihome.ui import camera_view, theme  # noqa: E402
 from mihome.ui.camera_view import CameraView  # noqa: E402
 
 FAILS: list[str] = []
+
+#: 永远连不上的本机地址：只用来读 ``source()``，不指望它出画面
+DEAD_URL = "rtsp://127.0.0.1:9/cam_test"
 
 
 def check(name: str, got, want) -> None:
@@ -138,12 +145,13 @@ def test_widget(app: QApplication) -> None:
     view.set_muted(False)
     check("取消静音立刻生效", view._audio_out.isMuted(), False)
 
-    # 喇叭显隐：靠 _has_audio 判定，真播放器此时 hasAudio() 为 False
+    # 喇叭显隐：主播放器现在只订阅视频轨，hasAudio() 恒为假，判定改看 _audio_ok
+    # （默认认为有，旁路真报错才收起）。这条同时证明"喇叭不再依赖主播放器"。
     view._hover = True
     view._set_state(CameraView.PLAYING)
     app.processEvents()
-    check("没有音轨时喇叭不出现", view._mute_btn.isVisible(), False)
-    check("没音轨不影响暂停键", view._pause_btn.isVisible(), True)
+    check("主播放器没有音轨，喇叭照样出现", view._mute_btn.isVisible(), True)
+    check("暂停键同时出现", view._pause_btn.isVisible(), True)
 
     # 假装有音轨（真实值要到 LoadedMedia 之后才为真，见 _on_media_status）
     view._has_audio = lambda: True  # type: ignore[method-assign]
@@ -179,15 +187,18 @@ def test_widget(app: QApplication) -> None:
     check("暂停 / 喇叭 / 独立窗口同尺寸",
           {view._pause_btn.width(), view._mute_btn.width(), view._pop_btn.width()},
           {camera_view._SIDE_BTN})
-    # 没有音轨时喇叭不占位：否则暂停键右边永远空着一格（用 compact 卡测，
-    # 那里本来就没有独立窗口键，暂停键贴右）
-    silent = make_view(compact=True)
-    silent._hover = True
-    silent._set_state(CameraView.PLAYING)
+    # 喇叭要占位：暂停键得往左让一格，不能压在喇叭上（compact 卡没有独立窗口键，
+    # 喇叭就是最右那颗）
+    talking = make_view(compact=True)
+    talking._hover = True
+    talking._set_state(CameraView.PLAYING)
     app.processEvents()
-    check("无音轨时暂停键贴右（不留空槽）",
-          silent._pause_btn.x(), silent.width() - 12 - silent._pause_btn.width())
-    silent.close()
+    check("有音轨时喇叭贴右",
+          talking._mute_btn.x(), talking.width() - 12 - talking._mute_btn.width())
+    check("暂停键在喇叭左边",
+          talking._pause_btn.x(),
+          talking._mute_btn.x() - 8 - talking._pause_btn.width())
+    talking.close()
     wall_probe = make_view(compact=True)
     check("compact 卡两个键同尺寸",
           {wall_probe._pause_btn.width(), wall_probe._mute_btn.width()},
@@ -252,6 +263,104 @@ def test_widget(app: QApplication) -> None:
     view.close()
 
 
+def test_side_audio(app: QApplication) -> None:
+    """视频轨 / 音频轨分开取：地址拼接、旁路的建与拆、暂停跟随。"""
+    print("\n-- 分轨：视频走 ?video，声音走 ?audio --")
+
+    check("视频轨参数", CameraView._variant("rtsp://h/cam_x", "video"),
+          "rtsp://h/cam_x?video")
+    check("带 query 的地址用 & 接",
+          CameraView._variant("rtsp://h/cam_x?src=a", "audio"),
+          "rtsp://h/cam_x?src=a&audio")
+    check("空地址不拼参数", CameraView._variant("", "video"), "")
+
+    view = make_view()
+    view.play(DEAD_URL)  # setSource 是同步的，读得到地址；不指望它真连上
+    check("play 只订阅视频轨", view._player.source().toString(), DEAD_URL + "?video")
+    check("play 之后仍是静音", view.muted, True)
+    check("静音不带旁路", view._side_player, None)
+    view.stop()
+    view.close()
+
+    view = make_view()
+    view._url = DEAD_URL
+    view._set_state(CameraView.PLAYING)
+    check("主播放器不在也认为能出声", view._has_audio(), True)
+    view.set_muted(False)
+    check_true("取消静音建了旁路", view._side_player is not None, "")
+    check("旁路只订阅音频轨", view._side_player.source().toString(),
+          DEAD_URL + "?audio")
+    check("旁路没有视频 sink", view._side_player.videoSink(), None)
+    check_true("旁路输出没被静音", not view._side_out.isMuted(), "")
+
+    # 暂停要连声音一起停：画面停了还在响是穿帮。
+    # 这里打桩记调用——真播放器连不上，PlaybackState 会直接掉回 Stopped，
+    # 拿状态判断只会验到"连不上"这件事。``toggle()`` 走 PLAYING 那一支要求
+    # 主播放器存在，所以先补一个（没有 source，pause/play 都是安全的空操作）。
+    view._player = QMediaPlayer()
+    calls: list[str] = []
+    view._side_player.pause = lambda: calls.append("pause")  # type: ignore[method-assign]
+    view._side_player.play = lambda: calls.append("play")  # type: ignore[method-assign]
+    view.toggle()
+    check("暂停 → 旁路也暂停", calls, ["pause"])
+    view.toggle()
+    check("继续 → 旁路跟着播", calls, ["pause", "play"])
+    view._player.deleteLater()
+    view._player = None
+
+    view.set_muted(True)
+    check("静音销毁旁路", view._side_player, None)
+    check("输出设备也放掉", view._side_out, None)
+    view.close()
+
+    # 停播的每条路都要清旁路：漏一条就会留下一个还在收包的解码器
+    for label in ("stop", "show_idle", "release_player", "_release_idle"):
+        v = make_view()
+        v._url = DEAD_URL
+        v._set_state(CameraView.PLAYING)
+        v.set_muted(False)
+        built = v._side_player is not None
+        if label == "_release_idle":
+            v._set_state(CameraView.PAUSED)
+        getattr(v, label)()
+        check(f"{label}() 清掉旁路", built and v._side_player is None, True)
+        v.close()
+
+    # 旁路报错只收喇叭键，不能把画面一起判死
+    view = make_view()
+    view._url = DEAD_URL
+    view._set_state(CameraView.PLAYING)
+    view.set_muted(False)
+    view._on_side_error(None, "boom")
+    check("报错后不再认为有音轨", view._audio_ok, False)
+    check("喇叭键收起", view._has_audio(), False)
+    check("旁路被收掉", view._side_player, None)
+    check("画面状态没被改", view.state, CameraView.PLAYING)
+    view.close()
+
+    # 反过来：画面自己断了，旁路不能还在响
+    view = make_view()
+    view._url = DEAD_URL
+    view._set_state(CameraView.PLAYING)
+    view.set_muted(False)
+    view._retries = 0
+    view._on_error(None, "boom")
+    check("画面报错时旁路被清", view._side_player, None)
+    check("进入错误态", view.state, CameraView.ERROR)
+    view.close()
+
+    # 自动重连这条支路也要带 ?video：漏了就是"重连后首帧又慢 0.8 s"
+    view = make_view()
+    view._url = DEAD_URL
+    view._player = QMediaPlayer()
+    view._set_state(CameraView.LOADING)
+    view._reconnect()
+    check("自动重连也只订阅视频轨", view._player.source().toString(),
+          DEAD_URL + "?video")
+    view.close()
+    app.processEvents()
+
+
 def test_handoff(app: QApplication) -> None:
     print("\n-- 搬会话 --")
     a = make_view()
@@ -261,9 +370,12 @@ def test_handoff(app: QApplication) -> None:
     a._sink = QVideoSink()
     a._audio_out = QAudioOutput()
     a._has_audio = lambda: True  # type: ignore[method-assign]
+    a._url = DEAD_URL  # 有地址才会起旁路
     a._set_state(CameraView.PLAYING)
     a.set_muted(False)
     audio = a._audio_out
+    side = a._side_player
+    check_true("取消静音建了旁路", side is not None, "")
 
     check_true("有活会话", a.has_live_playback, "")
     check_true("交给另一个控件", a.hand_off_to(b), "")
@@ -271,6 +383,7 @@ def test_handoff(app: QApplication) -> None:
     check("目标拿到同一个播放器", b._player is a._player, False)  # a 已置 None
     check_true("目标握着播放器", b._player is not None, "")
     check("音频输出一起搬过去了", b._audio_out is audio, True)
+    check("旁路播放器一起搬过去了", b._side_player is side, True)
     check("静音状态跟着搬", b.muted, False)
     check("输出设备没有被重新打开", audio.isMuted(), False)
 
@@ -288,6 +401,7 @@ def main() -> int:
     test_prefs()
     test_stream_url()
     test_widget(app)
+    test_side_audio(app)
     test_handoff(app)
     print()
     if FAILS:

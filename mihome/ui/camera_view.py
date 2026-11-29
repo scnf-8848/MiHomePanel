@@ -23,13 +23,15 @@
 也占着一个观看位。闲置阈值见 ``IDLE_RELEASE_SECONDS``（测试可用环境变量
 ``MIHOME_CAMERA_IDLE_SECONDS`` 调小）。
 
-**声音**（2026-11-10 接入）：go2rtc 取的流里本来就有音轨（局域网实测
-``audio, recvonly, OPUS/48000/2``），Qt 侧只要给 ``QMediaPlayer`` 配一个
-``QAudioOutput`` 就能出声。所以这里只做两件事：建播放器时配上输出设备、右下角
-给一个喇叭键。**静音不重建流**——``QAudioOutput.setMuted()`` 只是把声音关掉，
-音轨照收，点一下立刻有声，不用再等一个 GOP。喇叭的显隐看 ``hasAudio()``，
-而它要到 ``LoadedMedia`` 之后才为真（加载期恒为 False），所以显隐必须挂在
-``mediaStatusChanged`` 上，不能建播放器时判一次。
+**声音走旁路**（2026-11-29 改，此前是同一路里带音轨）：主播放器只订阅视频轨
+（RTSP 地址拼 ``?video``），声音另起一个**只订阅音频轨**（``?audio``）的
+``QMediaPlayer``，两路同属一个 go2rtc producer、共用同一次拨号，所以不额外占
+摄像头的观看位。这么拆是因为 ffmpeg 的 ``avformat_find_stream_info`` 要等**每一路
+流**都拿到首包才返回，而音轨（OPUS/48000/2）比视频晚 0.5–0.9 s 到——同一条流里
+带着它，首帧就得一起等。实测冷启 2.37 s → 1.59 s。
+反过来，旁路起播只要 0.05–0.09 s（producer 已被视频那路拉热），所以点喇叭时
+**画面一动不动、声音几乎立刻就到**，不是"重连"。
+静音时旁路根本不存在，省一个解码器和一条本地 RTSP 连接。
 
 **静音不跨会话保留**（2026-11-10 用户实测后定）：每次调 :meth:`CameraView.play`
 （也就是真的新开一路）都回到静音；而**暂停/继续**和**换承载面**（卡片 ↔ 详情页 ↔
@@ -61,7 +63,7 @@ from PySide6.QtGui import (
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
-from ..core import timing
+from ..core import applog, timing
 from . import theme
 from .widgets import draw_text
 
@@ -99,6 +101,11 @@ IDLE_RELEASE_SECONDS = 180
 # 用户决定要不要出声。所以它没有"全局默认值"也不落盘——上一个会话开过声音，
 # 下次打开不该继承（家里/店里的声音不该因为昨天点过一次就自己响起来）。
 _MUTED_DEFAULT = True
+
+#: 视频轨的查询参数。go2rtc 的 RTSP 认 ``?video`` / ``?audio``：只订阅指定的轨。
+#: 不写参数就是全要——那样 ffmpeg 会等音频首包，首帧白等 0.5–0.9 s。
+_TRACK_VIDEO = "video"
+_TRACK_AUDIO = "audio"
 
 #: 右下角操作键的边长。三个键（暂停 / 喇叭 / 独立窗口）必须同尺寸——大小不一
 #: 会让人以为它们权重不同，也让这一排像随手摆的。中央播放键是主操作，故意大一号。
@@ -169,6 +176,12 @@ class PlaybackHandoff:
     audio_out: QAudioOutput | None = None
     #: 静音状态跟着会话走，换承载面时不该突然出声或突然静音
     muted: bool = True
+    #: 旁路音频（只订阅音频轨的那一路）。**必须跟着会话搬**：留在旧控件上会继续
+    #: 出声，而新控件以为自己静音了；反过来搬丢了就是"换窗口后没声音"。
+    side_player: QMediaPlayer | None = None
+    side_out: QAudioOutput | None = None
+    #: 这台设备能不能出声（``_has_audio`` 的答案），喇叭键的显隐跟着它
+    audio_ok: bool = True
 
 
 class _RoundButton(QWidget):
@@ -413,8 +426,15 @@ class CameraView(QWidget):
         self._sink: QVideoSink | None = None
         self._audio_out: QAudioOutput | None = None
         #: 声音状态只属于**这次观看**：``play()`` 每次都会把它重置成静音，
-        #: 暂停/继续、换承载面（handoff）才保持。``_audio_out`` 是它的执行端。
+        #: 暂停/继续、换承载面（handoff）才保持。
         self._muted = _MUTED_DEFAULT
+        #: 旁路音频：只订阅音频轨的第二个播放器（见文件头「声音走旁路」）。
+        #: 静音时它是 ``None``——不建、不解码、不多一条本地 RTSP 连接。
+        self._side_player: QMediaPlayer | None = None
+        self._side_out: QAudioOutput | None = None
+        #: 这台设备能不能出声。以前靠 ``player.hasAudio()``；主播放器只订阅视频轨
+        #: 之后那个值恒为假，改成"默认有、旁路报错才置假"。
+        self._audio_ok = True
         self._buf_bucket = -1
         self._pos_logged = False
         self._meta_logged = False
@@ -498,6 +518,7 @@ class CameraView(QWidget):
         """
         self._clock.stop()
         self._idle.stop()
+        self._drop_side_audio()
         self._stopping = True
         player = self._player
         self._player = None
@@ -710,6 +731,9 @@ class CameraView(QWidget):
             meta_logged=self._meta_logged,
             audio_out=audio_out,
             muted=self._muted,
+            side_player=self._side_player,
+            side_out=self._side_out,
+            audio_ok=self._audio_ok,
         )
         self._clock.stop()
         self._idle.stop()
@@ -719,6 +743,18 @@ class CameraView(QWidget):
         sink.setParent(None)
         if audio_out is not None:
             audio_out.setParent(None)
+        side_player = self._side_player
+        side_out = self._side_out
+        if side_player is not None:
+            try:
+                side_player.errorOccurred.disconnect(self._on_side_error)
+            except (RuntimeError, TypeError):
+                pass
+            side_player.setParent(None)
+        if side_out is not None:
+            side_out.setParent(None)
+        self._side_player = None
+        self._side_out = None
         self._player = None
         self._sink = None
         self._audio_out = None
@@ -745,6 +781,18 @@ class CameraView(QWidget):
         self._audio_out = handoff.audio_out
         if self._audio_out is not None:
             self._audio_out.setParent(self)
+        # 旁路音频跟着会话接管：换承载面不该变成"没声音"或"两处都在响"
+        self._side_player = handoff.side_player
+        self._side_out = handoff.side_out
+        self._audio_ok = handoff.audio_ok
+        if self._side_player is not None:
+            self._side_player.setParent(self)
+            try:
+                self._side_player.errorOccurred.connect(self._on_side_error)
+            except (RuntimeError, TypeError):
+                pass
+        if self._side_out is not None:
+            self._side_out.setParent(self)
         self._muted = handoff.muted
         self._apply_mute()
         if self._audio_out is not None:
@@ -825,39 +873,114 @@ class CameraView(QWidget):
         return self._muted
 
     def toggle_mute(self) -> None:
-        """切声音。**只动输出设备，不碰播放器**：不用重建流、不用再等一个 GOP。"""
+        """切声音。**不碰视频播放器**：画面不重连、不重等 GOP。"""
         self.set_muted(not self._muted)
 
     def set_muted(self, muted: bool) -> None:
-        """只改这一路的声音，不落盘、不影响别的控件或下一次播放。"""
+        """只改这一路的声音，不落盘、不影响别的控件或下一次播放。
+
+        取消静音时**不是重连**：主播放器原样不动，另起一路只订阅音频轨的旁路。
+        producer 已经被视频那路拉热，实测 0.05–0.09 s 出声。
+        """
         self._muted = bool(muted)
         self._apply_mute()
+        if self._muted:
+            # 静音就把旁路整个扔掉：留着一个解码器和一条本地 RTSP 连接没有意义，
+            # 而且它会一直跟着 producer 收包。
+            self._drop_side_audio()
+        elif self._state in (CameraView.PLAYING, CameraView.PAUSED):
+            self._ensure_side_audio()
+            side = self._side_player
+            if side is not None:
+                if self._state == CameraView.PAUSED:
+                    side.pause()
+                else:
+                    side.play()
         self._refresh_buttons()
 
     def _apply_mute(self) -> None:
-        audio = self._audio_out
-        if audio is None:
-            return
-        try:
-            audio.setMuted(self._muted)
-        except RuntimeError:
-            pass
+        for audio in (self._side_out, self._audio_out):
+            if audio is None:
+                continue
+            try:
+                audio.setMuted(self._muted)
+            except RuntimeError:
+                pass
 
     def _has_audio(self) -> bool:
-        """流里有没有可听的音轨。
+        """这台设备能不能出声（喇叭键要不要出现）。
 
-        实测它**要到 ``LoadedMedia`` 之后才为真**，加载期恒 ``False``——所以按钮
-        显隐必须挂 ``mediaStatusChanged``，建播放器时判一次会把按钮永久藏掉。
+        以前问的是 ``player.hasAudio()``——那时音频和视频在同一条流里，它要到
+        ``LoadedMedia`` 之后才为真。现在主播放器只订阅视频轨，那个值恒为假，
+        所以改由 ``_audio_ok`` 回答：默认认为有（这批设备的音轨一直是
+        OPUS/48000/2），只有旁路真报错（设备没有音轨 / go2rtc 不认这条轨）才置假。
         """
-        player = self._player
-        if player is None:
-            return False
-        try:
-            # 用 getattr：验证脚本用鸭子类型的假播放器，不该为它实现全部接口
-            query = getattr(player, "hasAudio", None)
-            return bool(query()) if callable(query) else False
-        except RuntimeError:
-            return False
+        return self._audio_ok and self._state in (
+            CameraView.PLAYING,
+            CameraView.PAUSED,
+        )
+
+    @staticmethod
+    def _variant(url: str, track: str) -> str:
+        """给 go2rtc 的 RTSP 地址加一条"只要哪条轨"。
+
+        ``rtsp://127.0.0.1:8554/cam_x?video`` 只订阅视频轨，``?audio`` 只订阅
+        音频轨。地址本身已经带 query 时用 ``&`` 接（目前不会，但别假定）。
+        """
+        if not url:
+            return url
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}{track}"
+
+    def _ensure_side_audio(self) -> None:
+        """按需起旁路音频播放器（已经在了就什么都不做）。"""
+        if self._side_player is not None or not self._url or not self._audio_ok:
+            return
+        if self._state not in (CameraView.PLAYING, CameraView.PAUSED):
+            return
+        player = QMediaPlayer(self)
+        out = QAudioOutput(self)
+        out.setVolume(1.0)
+        out.setMuted(False)
+        player.setAudioOutput(out)
+        # 不设 videoSink：这一路只有音频轨，配了也只是空跑
+        player.errorOccurred.connect(self._on_side_error)
+        self._side_player = player
+        self._side_out = out
+        timing.mark("旁路音频请求", self._variant(self._url, _TRACK_AUDIO))
+        player.setSource(QUrl(self._variant(self._url, _TRACK_AUDIO)))
+        player.play()
+
+    def _drop_side_audio(self) -> None:
+        player = self._side_player
+        out = self._side_out
+        self._side_player = None
+        self._side_out = None
+        if player is not None:
+            try:
+                player.stop()
+                player.setSource(QUrl())
+                player.setAudioOutput(None)
+            except RuntimeError:
+                pass
+            player.deleteLater()
+        if out is not None:
+            try:
+                out.setMuted(True)  # 别在销毁的空隙里漏出半秒声音
+            except RuntimeError:
+                pass
+            out.deleteLater()
+
+    def _on_side_error(self, _err: object, text: str) -> None:
+        """旁路音频起不来：这台设备大概没有音轨，把喇叭键收掉。
+
+        只影响"能不能出声"，画面不受影响——这也是拆成两路的好处：音频出问题
+        不会把视频一起拖下水。
+        """
+        applog.log("camera", f"旁路音频失败，收起喇叭键：{text}")
+        self._audio_ok = False
+        self._drop_side_audio()
+        self._refresh_buttons()
 
     # -- 播放控制 --------------------------------------------------------
     def play(self, url: str) -> None:
@@ -865,6 +988,8 @@ class CameraView(QWidget):
         # 新开一路就回到静音：上一次开过声音不继承。暂停/继续（``toggle``）和换承载面
         # （``hand_off_to`` / ``adopt_playback``）都不经过这里，所以它们保持原状态。
         self._muted = _MUTED_DEFAULT
+        self._audio_ok = True
+        self._drop_side_audio()
         player = self._ensure_player()
         self._apply_mute()
         self._refresh_buttons()
@@ -889,7 +1014,7 @@ class CameraView(QWidget):
         player.stop()
         self._stopping = False
         self._set_state(CameraView.LOADING)
-        player.setSource(QUrl(url))
+        player.setSource(QUrl(self._variant(url, _TRACK_VIDEO)))
         player.play()
 
     def set_immediate_fallback(self, enabled: bool) -> None:
@@ -903,9 +1028,14 @@ class CameraView(QWidget):
         """播放键 / 暂停键共用的开关。"""
         if self._state == CameraView.PLAYING and self._player is not None:
             self._player.pause()
+            # 画面停了声音还在就是穿帮；旁路跟着一起停
+            if self._side_player is not None:
+                self._side_player.pause()
             self._set_state(CameraView.PAUSED)
         elif self._state == CameraView.PAUSED and self._player is not None:
             self._player.play()
+            if self._side_player is not None:
+                self._side_player.play()
             self._set_state(CameraView.PLAYING)
         elif self._state in (CameraView.IDLE, CameraView.RELEASED, CameraView.ERROR):
             # 地址还没取到：先切到加载态给反馈，外层准备好再调 play()
@@ -945,6 +1075,7 @@ class CameraView(QWidget):
             return
         timing.mark("闲置释放连接")
         self._clock.stop()
+        self._drop_side_audio()
         player = self._player
         self._stopping = True
         if player is not None:
@@ -966,6 +1097,7 @@ class CameraView(QWidget):
         # 让 `_on_frame` 直接丢，否则停了之后画面还会跳一下、帧计数也会涨。
         self._clock.stop()
         self._idle.stop()
+        self._drop_side_audio()
         self._stopping = True
         if self._player is not None:
             self._player.stop()
@@ -982,6 +1114,7 @@ class CameraView(QWidget):
             return
         self._clock.stop()
         self._idle.stop()
+        self._drop_side_audio()
         self._image = None
         self._frames = 0
         self._painted = False
@@ -1053,6 +1186,9 @@ class CameraView(QWidget):
             self._hint = ""
             self._sub = ""
             self._set_state(CameraView.PLAYING)
+        if first and not self._muted:
+            # 换承载面带过来的"开着声音"：新控件先把旁路补上（已在则什么都不做）
+            self._ensure_side_audio()
         if self._state == CameraView.PLAYING:
             now = time.monotonic()
             if now - self._snap_at >= self.SNAPSHOT_INTERVAL:
@@ -1088,6 +1224,7 @@ class CameraView(QWidget):
             return
         self._clock.stop()
         self._image = None
+        self._drop_side_audio()  # 画面没了，旁路不能还在响
         self._hint = self._reason() or (
             "画面中断，点重试重新连接" if self._frames else "无法打开画面"
         )
@@ -1109,8 +1246,8 @@ class CameraView(QWidget):
             # 真正的通道切换交给 errorOccurred（它总会跟着来）；这里只标一下，
             # 免得两条信号各触发一次回落。万一只有状态没有报错，9 秒看门狗兜底。
             timing.mark("明确失败（InvalidMedia）", "等待报错后切远程")
-        # ``hasAudio()`` 要到 ``LoadedMedia`` 之后才为真，喇叭的显隐得跟着状态走；
-        # 建播放器时判一次会把有音轨的流上的按钮永久藏掉（实测确认）。
+        # 状态一变就重排按钮：喇叭的显隐看的是"在播 / 暂停 + 这台设备有没有音轨"，
+        # 前者由状态决定，所以每个媒体状态都刷一次最省心。
         if status in (
             QMediaPlayer.LoadedMedia,
             QMediaPlayer.InvalidMedia,
@@ -1165,10 +1302,12 @@ class CameraView(QWidget):
         self._buf_bucket = -1
         self._pos_logged = False
         self._meta_logged = False
+        self._drop_side_audio()  # 旧旁路跟着这次断流一起作废，重连出画后再按需建
         self._stopping = True
         self._player.stop()
         self._stopping = False
-        self._player.setSource(QUrl(self._url))
+        # 别忘了仍然只要视频轨：漏了这层参数，重连会退回"全要"，首帧又慢 0.8 s
+        self._player.setSource(QUrl(self._variant(self._url, _TRACK_VIDEO)))
         self._player.play()
 
     # 视频区不接 press/release：让它冒泡到卡片，卡片既能把拖动排序接住，

@@ -221,7 +221,15 @@ def main() -> int:
                 check_true(
                     "按住期间补发多条", held >= 2, f"{HOLD_S:.2f}s 共 {held} 条"
                 )
-                check_true("松手后不再发", len(CALLS) == held, f"{held} → {len(CALLS)}")
+                after = len(CALLS)
+                # 松手那一刻可能正好有一条 HTTP 还在路上（``_send`` 是同步请求，
+                # 0.1–0.5 s 才返回），它会在 ``held`` 取完之后才记进 CALLS。
+                # 所以只断言"不会持续发"，不断言"一条都不多"。
+                check_true(
+                    "松手后不再续发（最多一条在途）",
+                    after - held <= 1,
+                    f"{held} → {after}",
+                )
 
                 # 用户报的"点一下转太多"：一次点击只能走一格。真点一下（按下即松开）
                 before_click = len(CALLS)

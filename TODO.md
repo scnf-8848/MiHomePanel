@@ -24,11 +24,13 @@
 
 ## B. 待排期：想法已记、明确暂不做（7 条）
 
-- **摄像头首帧还剩两段（2026-11-28 深夜，待拍板）**：云端换票那 0.7–1.0 s 已落地上线
-  （`go2rtc-vendor-cache.patch` + 启动即 `prepare()`），实测 3.45 s → 2.61 s。剩下：
-  ① **播放器侧 0.6–1.0 s**（首帧进 go2rtc receiver 比上屏早这么久，Qt 的 FFmpeg 后端
-  探测 / 缓冲改不了参数）——唯一解是换播放栈：go2rtc 吐 MPEG-TS over HTTP，PyAV 在进程内
-  解码后交给 `CameraView` 自绘；要重新验多路 / 声音 / 云台 / 换承载面不重连。
+- **摄像头首帧只剩一段（2026-11-29 更新，待拍板）**：已落地两处——云端换票
+  （`go2rtc-vendor-cache.patch` + 启动即 `prepare()`，3.45 s → 2.61 s）和**音轨拆路**
+  （主播放器 `?video`、声音走 `?audio` 旁路，2.37 s → 1.59 s，程序内冷 2.40 s /
+  热 1.51 s，点喇叭 0.06–0.12 s 出声且画面不重连）。
+  ① ~~播放器侧 0.6–1.0 s~~ **已作废**：实测那段时间是"等音频首包"，拆轨之后只剩
+  0.1–0.2 s 真·播放器开销，**换播放栈（PyAV / Rust + WebView2）不立项**——何况
+  Qt 读 `api/stream.ts` 6 次里 5 次 `NoMedia`，要换得连承载方式一起换。
   ② **摄像头重启那段 0.2–0.4 s**：已在两轮实测里否掉"补发 probe 前缀"，只能靠常驻保活
   一条会话（长期占一个观看位 + 上行，代价要单独拍板）。
   → [camera-first-frame.md](docs/reference/camera-first-frame.md)
@@ -127,7 +129,19 @@
 进程 CPU，记「点第一格 → 六格全出画」的秒数；若选源栏掉帧就把 `THUMB_REFRESH_SECONDS`
 调大或改成"只更新内存、停播时才写盘"。
 
-## 最近完成（2026-11-15 ~ 11-28）
+## 最近完成（2026-11-15 ~ 11-29）
+
+- **摄像头首帧再降 0.8 s：视频与音频拆成两路（2026-11-29）**：ffmpeg 的
+  `avformat_find_stream_info` 要等每一路流都拿到首包，这台设备的 `OPUS/48000/2`
+  比视频晚到 0.5–0.9 s，同一路里带着它首帧就得一起等。改成主播放器只订阅 `?video`、
+  声音由旁路 `QMediaPlayer` 订阅 `?audio`（同一 producer，不额外占观看位）：
+  首帧 2.37 s → **1.59 s**，程序内端到端 **冷 2.40 s / 热 1.51 s**；点喇叭
+  **0.06–0.12 s** 出声且画面一帧不重连。顺带推翻"剩下 0.6–1.0 s 在 Qt 播放器"的旧
+  结论（那是等音频），并把 `api/stream.ts`（Qt 5/6 次 NoMedia）、`api/stream.mp4`
+  （无音轨）两条承载方式实测否掉。
+  验证：`verify_camera_audio` 扩到分轨（建/拆/暂停跟随/四条停播路径/handoff/报错收喇叭）。
+  复现：`scripts/probe_camera_carrier.py`、`scripts/probe_camera_split.py`。
+  → [camera-first-frame.md](docs/reference/camera-first-frame.md)
 
 - **摄像头首帧：云端换票挪出关键路径（2026-11-28 深夜，实测 3.45 s → 2.61 s）**：
   新增自建 go2rtc 的第三个补丁 `go2rtc-vendor-cache.patch`——`miss_get_vendor` 按
