@@ -131,6 +131,19 @@
 
 ## 最近完成（2026-11-15 ~ 11-29）
 
+- **mijia-desktop 非摄像头维度对比（2026-11-29，纯调研无改动）**：登录都是扫码+单账号，
+  差在凭据落地（对方 OS keyring + zeroize、前端只见 `SessionView`，我们明文 `auth.json` 与
+  mijiaAPI CLI 共用）和地区（对方 8 区、我们固定 cn）；token 对方主 serviceToken 不过期刷新、
+  我们上游每请求前自动续期。设备获取**两边都靠轮询、都没有推送**（对方 `PERFORMANCE.md`
+  自承桌面登录未验证推送鉴权），对方清单 30 s / 可见态 10 s / 详情 5–10 s，我们前台
+  3 s / 托盘 15 s / 拓扑 5 min——省请求方向相反（对方降频+缓存复用，我们高频但只读必要属性）。
+  卡片都是 category 为主、型号为辅：对方 167 条能力规则 + 从云端拉米家 App 卡片配置，
+  我们 26 条本地 `PROFILES` + 4 条型号特判；详情页对方多 `PanelLayout` 专用壳，
+  我们统一 `DetailDialog` 数据驱动。三点差异**仅参考不做**：改凭据要接管上游登录态、
+  云端布局与本项目重排信息的取向冲突、能力表 167 vs 26 粒度不同不构成覆盖差距。
+  → [mijia-desktop-comparison.md](docs/reference/mijia-desktop-comparison.md)（摄像头那部分仍在
+  [mijia-desktop-video.md](docs/reference/mijia-desktop-video.md)，其"整套替换明确排除"不变）
+
 - **远程多路同屏：不再"每开一路掐断其它格"（2026-11-29）**：以前换源/加源只能
   `restart()` 整个 go2rtc（0.85 s），重启会掐断所有消费者——监控页上正在播的格子直接
   `Demuxing failed`，而且不会自愈（播放器的重连预算在首帧阶段就用完了）。改成 go2rtc
