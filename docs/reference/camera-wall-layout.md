@@ -57,14 +57,17 @@
 `consumers: null`，且日志里 `miss` / `dial` 命中 **0 行**——producer 是**按需拨号**
 的。所以进监控页时把全家的摄像头源一次性写进配置，**零成本、不占观看位、不耗上行**。
 
-**但改配置要重启进程**：`CameraService._open` 在"这台不在配置里"时分两路——同源复用，
-否则 `runtime.restart(sources)`。而 `restart()` 是 `stop()` + `start()`，**会把所有正在
-播的流一起掐断**。所以不能"每格播的时候各加一条源"：那样第二格一开就把第一格掐了。
-→ 新增 `CameraService.prepare(client, nodes)`：进页面时一次登记全量，之后每格
-`open()` 都命中 `_same_source`，不重启。
+**当时的限制（2026-11-29 已解，结论保留更正）**：`CameraService._open` 在"这台不在
+配置里"时走 `runtime.restart(sources)`，而 `restart()` 是 `stop()` + `start()`，**会把
+所有正在播的流一起掐断**。所以不能"每格播的时候各加一条源"。当时的解法是
+`CameraService.prepare(client, nodes)`：进页面时一次登记全量，之后每格 `open()` 都命中
+`_same_source`。
 
-（运行时用 `POST /api/streams` 热加源这条路没走通：参数格式试错返回 400。既然预置
-已经能解决问题，不再深挖；`/api/streams` 只用来读状态。）
+**2026-11-29 实测把"热加源走不通"这条推翻了**：当时试的是 `POST /api/streams`，返回
+400 是**方法不对**——go2rtc 用的是 `PUT`。`PUT /api/streams?name=cam_x&src=<url>` 实测
+3–5 ms，`DELETE` 3–27 ms，**只动这一条流，别的流一个包都不掉**。所以现在加源/换源都是
+单流级，`prepare()` 降级成"省点首格延迟"，见 `docs/dev/camera.md`「关中继之后要删掉
+那条流」。教训：把"做不到"写进结论前，先确认试的方法对不对（这里差一个 HTTP 方法）。
 
 ## 4. 远程多路：relay 从"进程内一条"改成"按设备各一条"
 

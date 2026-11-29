@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""摄像头：关中继之后的 go2rtc 复位（全打桩，不碰真摄像头、不起真进程）。
+"""摄像头：关中继之后的流清理 + 单流级增删（全打桩，不碰真摄像头、不起真进程）。
 
-2026-11-29 真机实测的问题：中继一断，go2rtc 里那条源的生产者就废了——它的 CS2
-连的是已经关掉的端口，而源 URL 一个字没变，下一次取流照样命中"复用现有流"，
-消费者一个包都收不到。监控页"退出再进来"卡在加载中 62.6 s 才出画面就是这么来的。
+2026-11-29 真机实测的两个问题：
 
-这段逻辑有三块，各自都要卡住：
+1. 中继一断，go2rtc 里那条源的生产者就废了——它的 CS2 连的是已经关掉的端口，
+   而源 URL 一个字没变，下一次取流照样命中"复用现有流"，消费者一个包都收不到。
+   监控页"退出再进来"卡在加载中 62.6 s 才出画面就是这么来的。
+2. 以前清这条废流是**重启整个进程**（0.85 s）。重启会掐断所有消费者：监控页
+   多路同屏时，每新开一路就把已经播着的其它路全踢黑（实测播放器直接
+   ``Demuxing failed``，不会自愈）。
 
-1. ``release`` 关掉中继后记一笔"这条源废了"（``_stale_epoch``），并在**确认没人在
-   看**之后后台重启一次 go2rtc；
-2. 还有别的画面在看就不许重启（会把人家掐断），记账留着；
-3. 取址时如果这笔账还对得上当前进程，即使源没变也要重启——换了进程（代号变了）
-   就不必了。
+现在改成单流级增删（``PUT/DELETE /api/streams``，实测 3–27 ms）。这段逻辑
+四条都要卡住：
+
+1. ``release(did)`` 关中继的同时 DELETE 掉这条流，**一次都不重启**；
+2. 别的画面在看也照样删自己那条（只影响这一路，不需要"确认没人在看"）；
+3. 取址时源没变、但流被删过 → 重新 PUT；换了源 → DELETE+PUT，都不重启；
+4. 新增一路 / ``prepare`` 热加，也不重启，别的流一个包都不掉。
 
     .venv\\Scripts\\python.exe -X utf8 scripts\\verify_camera_release.py
 """
@@ -19,7 +24,6 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,7 +43,11 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 class FakeRuntime:
-    """够用的替身：只实现 CameraService 用到的那几个成员。"""
+    """够用的替身：实现 CameraService 用到的那几个成员。
+
+    ``live`` = 这个"进程"里实际登记着的流；``restarts`` 必须一直是 0 —— 新实现
+    任何情况下都不许重启进程。
+    """
 
     def __init__(self, sources: list[CameraSource], *, epoch: int = 1, busy: int = 0) -> None:
         self.sources = list(sources)
@@ -50,6 +58,9 @@ class FakeRuntime:
         self.pass_token = "p"
         self._busy = busy
         self.restarts = 0
+        self.live = {f"cam_{s.did}" for s in sources}
+        self.puts: list[CameraSource] = []
+        self.drops: list[str] = []
 
     def consumers(self) -> int:
         return self._busy
@@ -61,6 +72,20 @@ class FakeRuntime:
 
     def stop(self) -> None:
         self.running = False
+
+    def has_stream(self, did: str) -> bool:
+        return f"cam_{did}" in self.live
+
+    def set_source(self, src: CameraSource) -> str:
+        self.puts.append(src)
+        self.sources = [s for s in self.sources if s.did != src.did]
+        self.sources.append(src)
+        self.live.add(f"cam_{src.did}")
+        return self.url(src.did)
+
+    def drop_source(self, did: str) -> None:
+        self.drops.append(did)
+        self.live.discard(f"cam_{did}")
 
     def url(self, did: str) -> str:
         return f"rtsp://127.0.0.1:8554/cam_{did}"
@@ -87,6 +112,13 @@ NODE = SimpleNamespace(
     name="客厅摄像头",
     online=True,
 )
+NODE2 = SimpleNamespace(
+    did="1000000002",
+    model="chuangmi.camera.069a01",
+    localip="192.0.2.10",
+    name="书房摄像头",
+    online=True,
+)
 CLIENT = SimpleNamespace(
     raw=lambda: SimpleNamespace(auth_data={"userId": "u", "passToken": "p"})
 )
@@ -106,68 +138,79 @@ def lan_source() -> CameraSource:
     )
 
 
-def wait_for(pred, timeout: float = 3.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(0.02)
-    return pred()
-
-
 def main() -> int:
     if find_binary() is None:
         print("没有 go2rtc 二进制，跳过（这段逻辑不依赖它，但 _open 会直接报错）")
         return 0
 
-    print("\n1) 关中继：记账 + 没人在看就后台重启一次")
+    print("\n1) 关中继：DELETE 这条流，进程不重启")
     runtime = FakeRuntime([lan_source()])
     svc = make_service(runtime)
     session = FakeSession()
     svc._relays[NODE.did] = session
     svc.release(NODE.did)
     check("中继会话真的关了", session.closed)
-    check("记下了'这条源废了'", svc._stale_epoch.get(NODE.did) == 1, str(svc._stale_epoch))
-    check(
-        "后台把 go2rtc 重启了",
-        wait_for(lambda: runtime.restarts == 1),
-        f"restarts={runtime.restarts}",
-    )
-    check("重启之后记账清空", not svc._stale_epoch, str(svc._stale_epoch))
+    check("这条流被删了", runtime.drops == [NODE.did], str(runtime.drops))
+    check("进程里不再有它", not runtime.has_stream(NODE.did))
+    check("一次都没重启", runtime.restarts == 0, f"restarts={runtime.restarts}")
 
-    print("\n2) 还有别的画面在看：不许重启，记账留着")
-    runtime2 = FakeRuntime([lan_source()], busy=1)
+    print("\n2) 还有别的画面在看：照样只删自己那条，不重启")
+    runtime2 = FakeRuntime([lan_source(), CameraSource(
+        did=NODE2.did, model=NODE2.model, localip=NODE2.localip, name=NODE2.name
+    )], busy=1)
     svc2 = make_service(runtime2)
     svc2._relays[NODE.did] = FakeSession()
     svc2.release(NODE.did)
-    time.sleep(0.8)  # 复位线程至少会先等 200 ms 再问一次
-    check("一个消费者都不许动", runtime2.restarts == 0, f"restarts={runtime2.restarts}")
-    check("记账仍留着，等下次取址", svc2._stale_epoch.get(NODE.did) == 1, str(svc2._stale_epoch))
+    check("只删了这台", runtime2.drops == [NODE.did], str(runtime2.drops))
+    check("另一台的流还在", runtime2.has_stream(NODE2.did))
+    check("仍然没重启", runtime2.restarts == 0, f"restarts={runtime2.restarts}")
 
-    print("\n3) 取址时这笔账对得上：源没变也要重启")
-    runtime3 = FakeRuntime([lan_source()], epoch=1)
+    print("\n3) 取址：源没变但流被删过 → 重新 PUT，不重启")
+    runtime3 = FakeRuntime([lan_source()])
     svc3 = make_service(runtime3)
-    svc3._stale_epoch[NODE.did] = 1
+    runtime3.drop_source(NODE.did)  # 模拟 release 删过
     url = svc3.open(CLIENT, NODE, remote=False)
-    check("确实重启了一次", runtime3.restarts == 1, f"restarts={runtime3.restarts}")
+    check("重新登记了一次", [s.did for s in runtime3.puts] == [NODE.did],
+          str([s.did for s in runtime3.puts]))
     check("地址照旧下发", url.endswith(f"cam_{NODE.did}"), url)
-    check("重启之后记账清空", not svc3._stale_epoch, str(svc3._stale_epoch))
+    check("没有重启", runtime3.restarts == 0, f"restarts={runtime3.restarts}")
 
-    print("\n4) 账对不上（中间换过进程）：照常复用，不重启")
-    runtime4 = FakeRuntime([lan_source()], epoch=7)
+    print("\n4) 取址：换源（例如中继换了端口）→ DELETE+PUT，不重启")
+    runtime4 = FakeRuntime([lan_source()])
     svc4 = make_service(runtime4)
-    svc4._stale_epoch[NODE.did] = 1  # 旧进程的账
-    svc4.open(CLIENT, NODE, remote=False)
-    check("没有多余的重启", runtime4.restarts == 0, f"restarts={runtime4.restarts}")
+    svc4._relays[NODE.did] = FakeSession()
+    svc4.open(CLIENT, NODE, remote=True)  # 远程源：host/port 与局域网那条不同
+    check("走了一次热更", len(runtime4.puts) == 1, str(len(runtime4.puts)))
+    check("热更的是远程源", runtime4.puts[0].remote and runtime4.puts[0].port == 32108)
+    check("没有重启", runtime4.restarts == 0, f"restarts={runtime4.restarts}")
 
-    print("\n5) release() 不带 did：只收全部中继，不记账不复位")
+    print("\n5) 新增一路：只 PUT 新的，已在播的那条不动，不重启")
     runtime5 = FakeRuntime([lan_source()])
     svc5 = make_service(runtime5)
-    svc5._relays[NODE.did] = FakeSession()
-    svc5.release()
-    time.sleep(0.4)
-    check("没记当", not svc5._stale_epoch, str(svc5._stale_epoch))
-    check("没重启", runtime5.restarts == 0, f"restarts={runtime5.restarts}")
+    svc5.open(CLIENT, NODE2, remote=False)
+    check("只登记了新的一台", [s.did for s in runtime5.puts] == [NODE2.did],
+          str([s.did for s in runtime5.puts]))
+    check("老那台仍在进程里", runtime5.has_stream(NODE.did))
+    check("没有重启（老那台一个包都不会掉）", runtime5.restarts == 0)
+    check("配置里两条源都在", {s.did for s in runtime5.sources} == {NODE.did, NODE2.did})
+
+    print("\n6) release() 不带 did：只收全部中继，不删流不重启")
+    runtime6 = FakeRuntime([lan_source()])
+    svc6 = make_service(runtime6)
+    svc6._relays[NODE.did] = FakeSession()
+    svc6.release()
+    check("没删流", not runtime6.drops, str(runtime6.drops))
+    check("没重启", runtime6.restarts == 0, f"restarts={runtime6.restarts}")
+
+    print("\n7) prepare：进程在跑时逐条热加，不重启")
+    runtime7 = FakeRuntime([lan_source()])
+    svc7 = make_service(runtime7)
+    count = svc7.prepare(CLIENT, [NODE, NODE2])
+    check("返回登记台数", count == 2, str(count))
+    check("只热加了缺的那台", [s.did for s in runtime7.puts] == [NODE2.did],
+          str([s.did for s in runtime7.puts]))
+    check("已在的那台没被重登记", runtime7.has_stream(NODE.did))
+    check("没有重启", runtime7.restarts == 0, f"restarts={runtime7.restarts}")
 
     print()
     if FAILED:

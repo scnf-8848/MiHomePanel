@@ -22,14 +22,8 @@
 > **监控页已落地**（2026-11-19）：三种入口都接了页面，「功能区收尾」只剩图标 / 排布 /
 > 常驻这些视觉待定，不再占 A 段条目。
 
-## B. 待排期：想法已记、明确暂不做（8 条）
+## B. 待排期：想法已记、明确暂不做（7 条）
 
-- **远程多路同屏：每开一路会掐断在播的那几格（2026-11-29 排查时发现）**：远程偏好的
-  每一路都是一个 relay 会话，端口 / 主机一变，`_same_source` 就判"源变了"→ `restart()`
-  整进程重启，正在播的其它格会黑（监控页格子没有看门狗，不会自愈）。要真做得多路远程，
-  得让 go2rtc 只重启那一条流（API 侧 `New()` 换 Stream 实测不顶用，见
-  [camera-first-frame.md](docs/reference/camera-first-frame.md) §7）或者常驻保活 relay。
-  一台摄像头用不出这个问题，先记着；别在文档里承诺"6 路远程能同时跑"。
 - **摄像头首帧只剩一段（2026-11-29 更新，待拍板）**：已落地两处——云端换票
   （`go2rtc-vendor-cache.patch` + 启动即 `prepare()`，3.45 s → 2.61 s）和**音轨拆路**
   （主播放器 `?video`、声音走 `?audio` 旁路，2.37 s → 1.59 s，程序内冷 2.40 s /
@@ -136,6 +130,18 @@
 调大或改成"只更新内存、停播时才写盘"。
 
 ## 最近完成（2026-11-15 ~ 11-29）
+
+- **远程多路同屏：不再"每开一路掐断其它格"（2026-11-29）**：以前换源/加源只能
+  `restart()` 整个 go2rtc（0.85 s），重启会掐断所有消费者——监控页上正在播的格子直接
+  `Demuxing failed`，而且不会自愈（播放器的重连预算在首帧阶段就用完了）。改成 go2rtc
+  的单流级 `PUT/DELETE /api/streams`：`release(did)` 关中继时 DELETE 掉这条流（27 ms，
+  生产者跟着停）、`_open` 换源时先 DELETE 再 PUT（3–5 ms）、`prepare` 逐条热加。
+  **真机实测**：在播时热加一路 23 ms、删掉 4 ms，之后老路照常出 122 / 80 帧，一帧没断；
+  "退出再进来"从 62.6 s → **2.0 s**。同名 `PUT` 单独用仍然不顶用（`New()` 不停旧生产者），
+  必须 DELETE 再 PUT。
+  验证：`verify_camera_release.py` 重写（7 组：删流/有人在看/流被删过/换源/新增/全放/
+  prepare 热加，`restarts` 恒为 0）；复现：`scripts/probe_camera_multiview.py`。
+  → [camera-first-frame.md](docs/reference/camera-first-frame.md) §7、[dev/camera.md](docs/dev/camera.md)「关中继之后要删掉那条流」
 
 - **摄像头首帧再降 0.8 s：视频与音频拆成两路（2026-11-29）**：ffmpeg 的
   `avformat_find_stream_info` 要等每一路流都拿到首包，这台设备的 `OPUS/48000/2`

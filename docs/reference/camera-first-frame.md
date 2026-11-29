@@ -168,25 +168,31 @@ go2rtc 里那条源的生产者不会跟着停（`/api/streams` 里 `producers` 
 要到 ~60 s（RTSP `Session: timeout=60` 那一档）它自己散架重拨才出画。同一进程第一轮
 3.4 s，第二轮 62.6 s，局域网偏好下没有这个现象。
 
-修法与实测表见 [dev/camera.md](../dev/camera.md)「关中继之后必须复位 go2rtc」：
-关 relay 记一笔"这条源废了"（带进程代号），后台确认没人在看就重启一次 go2rtc（0.85 s），
-取址时账对得上就强制重启。改后：退出再进来 3.2 s、进页面 18 ms（原 864 ms）。
+修法与实测表见 [dev/camera.md](../dev/camera.md)「关中继之后要删掉那条流」：
+关 relay 的同时 `DELETE` 掉这条流（27 ms，生产者跟着停），取址时发现流不在就重新
+`PUT`。**全程不重启进程**（以前那版是后台重启 go2rtc，0.85 s，会把别人的画面一起掐断）。
+改后：退出再进来 **2.0 s**、进页面 8 ms（原 864 ms）。
 
-**顺带否掉一条捷径**：`PUT /api/streams?name=cam_x&src=<同一条源>`（让 go2rtc 的
-`New()` 重建 Stream 对象）**不顶用**——旧生产者只是从 map 上摘掉、goroutine 还在，实测
-照样卡 90 s 未恢复。只有换进程才干净。
+**顺带否掉一条捷径**：同名 `PUT /api/streams?name=cam_x&src=<同一条源>`（让 go2rtc 的
+`New()` 换一个 Stream 对象）**不顶用**——旧生产者只是从 map 上摘掉、goroutine 还在，
+实测照样卡 90 s 未恢复。要真替换必须 **先 `DELETE` 再 `PUT`**（DELETE 会 `Stop()`），
+这也正是现在 `release` / `set_source` 的做法。
 
 **② 远程路径本身就比局域网慢一倍左右**（不是 bug）：同一台 069a01、同一台机器，
-远程中继稳态 3.2–4.2 s vs 局域网 1.6–2.5 s，差值在 relay 的 P2P 建立（1.1–2.0 s）
+远程中继稳态 2.0–4.2 s vs 局域网 1.6–2.5 s，差值在 relay 的 P2P 建立（1.1–2.0 s）
 和它带来的首包更晚。偏好是 `remote_only` 时别指望 §4 的 1.5 s。
 
-**③ 多路远程同屏的坑（未做）**：每开一路新 relay，`host/port` 一变就是一次整进程
-`restart()`，正在播的那几格会被掐断。一台设备用不出来，多台要单独排期（`TODO.md` B 段）。
+**③ 多路远程同屏已经不再是坑（2026-11-29 修）**：以前每开一路新 relay，`host/port`
+一变就是一次整进程 `restart()`，正在播的其它格直接 `Demuxing failed` 且不自愈。
+现在换源/加源都是单流级 DELETE+PUT。真机实测（`scripts/probe_camera_multiview.py`）：
+在播时热加一路 **23 ms**、删掉 **4 ms**，之后 6 s / 4 s 里老路照常出 122 / 80 帧。
 
 ```bash
 # 监控页三段耗时（真 go2rtc + 真摄像头，建真的 MonitorPage）
 .venv\Scripts\python.exe -X utf8 scripts\probe_monitor_load.py
 # 强制走局域网那一档做对照
 set MIHOME_PROBE_NET=lan_first && .venv\Scripts\python.exe -X utf8 scripts\probe_monitor_load.py
+# 多路同屏：热加一路时老路会不会断（真机，用假源当第二路）
+.venv\Scripts\python.exe -X utf8 scripts\probe_camera_multiview.py
 ```
 
