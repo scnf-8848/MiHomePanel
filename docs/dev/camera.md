@@ -468,6 +468,48 @@ RTSP 会话**：
 节流与停播存最后一帧 / 预热地址命中与 epoch 失效后重取"。调研与实测数字见
 [`docs/reference/camera-wall-layout.md`](../reference/camera-wall-layout.md)。
 
+### 关中继之后必须复位 go2rtc（2026-11-29）
+
+**症状**：监控页"退出再进来、点播放"偶尔卡在「正在取流…」——实测 **62.6 s** 才出画面；
+同一次进程里第一轮只要 3.4 s。局域网偏好下没有这个现象。
+
+**根因**：`PlaybackOwnership._release_one` 停播时会 `camera_service().release(did)`，
+把 relay 会话关掉。但 go2rtc 里那条源的生产者不会跟着停（消费者断了它还在，`/api/streams`
+里 `producers` 一直在）。于是一个**废掉的生产者**留在 Stream 上：它的 CS2 连的是已经
+关掉的 relay 端口，而源 URL 一个字没变——下一次取流照样命中 `_same_source` 的
+"复用现有流"，消费者一个包都收不到，直到 ~60 s 后（RTSP `Session: timeout=60` 那一档）
+它自己散架、重新拨号才出画面。
+
+**做法**（`core/camera.py`）：
+
+1. `release(did)`：关中继之前先记一笔 `_stale_epoch[did] = runtime.epoch`（"这条源废了，
+   出事时是第几个进程"），然后**在后台**（`relay-reset` 线程）等 200 ms 让 go2rtc 收完
+   自己那条垂死的 EOF，再问 `/api/streams` 的消费者数：`0` 才 `runtime.restart(sources)`
+   （0.85 s，界面不可见），并清账；**还有人看就一次都不许动**——重启会把别的画面一起掐断，
+   那种情况把账留着。
+2. `_open()`：`_stale_epoch` 的账对得上当前 `epoch` 时，即使 `_same_source` 为真也走
+   `restart()`。账是"按进程代号记的"，换过进程自然失效，所以不需要谁去清理
+   （`_stop_runtime` 也会清）。
+3. `MonitorPage.prepare_streams()` 改**后台线程**：`prepare()` 要拿取流服务那把锁，而它
+   可能正被上面这次复位重启占着 0.85 s——以前同步调，进页面就会卡（实测首次进页面
+   864 ms、复位中 163 ms）。顺序不怕乱：点播放的 `_work` 走同一把锁，一定排在登记之后。
+
+**实测**（069a01，远程中继，`scripts/probe_monitor_load.py`）：
+
+| | 改前 | 改后 |
+|---|---|---|
+| 进页面（show+prepare） | 864 ms / 163 ms | 18 ms / 7 ms |
+| 点播放→出画面（第 1 轮） | 3.4–3.9 s | 4.2 s |
+| 点播放→出画面（退出再进来） | **62.6 s**（卡死） | 3.2 s |
+| 局域网偏好，第 1 / 2 轮 | 2.5 / 1.6 s | 2.5 / 1.6 s |
+
+教训：**中继是"进程外的一段传输"，它的生死和 go2rtc 的生产者不是一回事**。凡是
+"关闭了某条链路但源还在配置里"的动作，都要问一句 go2rtc 那边是不是留了个僵尸；
+只改 Python 侧的对象生命周期是不够的。
+
+多路远程同屏的已知代价（还没做）：每开一路新的 relay 都等于换了一次源
+（`host/port` 变了）→ 一次 `restart()`，正在播的那几格会被掐断。见 `TODO.md` B 段。
+
 ### 声音：go2rtc 一直在取音轨，Qt 只是没接输出设备
 
 `xiaomi://` 的 `audio` 参数是**真参数**（`pkg/xiaomi/miss/client.go` 的 `StartMedia`

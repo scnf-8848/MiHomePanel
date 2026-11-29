@@ -438,6 +438,27 @@ class Go2rtcRuntime:
     def stream_name(did: str) -> str:
         return f"cam_{did}"
 
+    def consumers(self) -> int:
+        """现在有几路消费者在收流。``-1`` = 问不出来（别拿它做"可以重启"的依据）。
+
+        只有"0"这一个值有用：重启进程会掐断所有消费者，所以动手之前必须确认没人看。
+        """
+        if not self.running or not self.api_port:
+            return -1
+        url = f"http://127.0.0.1:{self.api_port}/api/streams"
+        try:
+            with urllib.request.urlopen(url, timeout=0.8) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            return -1
+        if not isinstance(data, dict):
+            return -1
+        total = 0
+        for stream in data.values():
+            if isinstance(stream, dict):
+                total += len(stream.get("consumers") or ())
+        return total
+
     def _stream_names(self) -> set[str]:
         return {
             self.stream_name(src.did)
@@ -679,6 +700,9 @@ class CameraService:
         # ``open`` 可能阻塞数秒，串行是预期——宁可让墙面多等一会儿，也不能让
         # 两条会话同时改 go2rtc 的源、互相把 relay 抢掉。
         self._lock = threading.RLock()
+        #: 中继关掉之后就"废"了的源：did → 出事时那个 go2rtc 进程的代号。
+        #: 换进程（代号变了）自动失效，所以不需要谁去清理。详见 ``release``。
+        self._stale_epoch: dict[str, int] = {}
         #: 这个 go2rtc 构建带不带云台接口；None = 还没问过
         self._ptz_ok: bool | None = None
 
@@ -794,16 +818,25 @@ class CameraService:
             self._runtime.start([src])
         else:
             current = {s.did: s for s in self._runtime.sources}.get(did)
-            if _same_source(current, src):
+            # 中继关过、又没换过进程：这条源在 go2rtc 里挂着一个已经废掉的生产者。
+            # 它的 URL 一个字没变，``_same_source`` 会判"复用现有流"，而那个生产者
+            # 的 CS2 连的是已经关掉的端口——消费者一个包都收不到（实测要等 60 s）。
+            # 所以宁可重启一次进程（0.85 s），也比让画面卡一分钟强。
+            stale = self._stale_epoch.get(did) == self._runtime.epoch
+            if _same_source(current, src) and not stale:
                 timing.mark("go2rtc 复用现有流")
                 return self._runtime.url(did)
-            timing.mark("go2rtc 重启：取流源变化")
+            timing.mark(
+                "go2rtc 重启：中继已换，旧生产者作废" if stale
+                else "go2rtc 重启：取流源变化"
+            )
             # 只替换同一台设备的源。**别的设备的源（包括远程源）必须留着**：
             # 监控页同时播多路时，加第二路不能把第一路的源删掉——重启进程本身
             # 已经会掐断所有消费者，删源会让它连"还在配置里"都保不住。
             sources = [s for s in self._runtime.sources if s.did != did]
             sources.append(src)
             self._runtime.restart(sources)
+            self._stale_epoch.clear()  # 新进程里没有旧生产者了
         url = self._runtime.url(src.did)
         timing.mark("RTSP 地址下发", url)
         return url
@@ -886,6 +919,7 @@ class CameraService:
             if running:
                 timing.mark("预置取流源：重启 go2rtc", f"{len(sources)} 台")
                 self._runtime.restart(sources)  # type: ignore[union-attr]
+                self._stale_epoch.clear()  # 新进程里没有旧生产者了
             else:
                 self._stop_runtime()
                 self._runtime = Go2rtcRuntime(binary, user_id, pass_token)
@@ -941,15 +975,70 @@ class CameraService:
 
         局域网路径不经过这里——go2rtc 的会话由播放器断开自然结束。
         ``did`` 为空 = 全部放掉（退出前的统一收尾）。
+
+        **关中继之后必须在后台把 go2rtc 复位一次**（2026-11-29 实测）：中继一断，
+        go2rtc 里那条源的生产者就废了——它的 CS2 连的是已经关掉的端口，而源 URL
+        一个字没变，下一次取流照样命中 ``_same_source`` 的"复用现有流"，消费者
+        一个包都收不到，要等 **60 s** 才自己缓过来（监控页"退出再进来"卡在加载中
+        就是这么来的，实测 62.6 s 才出画面）。复位 = 重新起一次进程（0.85 s，在
+        后台、界面不可见），比把这 60 s 丢给用户划算。
+
+        复位前要确认"没人在看"：进程一重启，所有消费者都会被掐断。所以先等
+        200 ms 让 go2rtc 收完自己那条垂死的 EOF，再看 ``/api/streams``；还有别的
+        画面在播就放弃——那种情况由 ``_stale_epoch`` 兜着，下次取址这台设备时
+        再重启。
         """
+        if not did:
+            with self._lock:
+                self._close_relay()
+            return
         with self._lock:
+            if did not in self._relays:
+                return
+            # 记"出事时那个进程的代号"：换过进程这条自然失效，不用谁去清理
+            self._stale_epoch[did] = self._runtime.epoch if self._runtime is not None else -1
             self._close_relay(did)
+        threading.Thread(
+            target=self._reset_after_relay, name="relay-reset", daemon=True
+        ).start()
+
+    def _reset_after_relay(self) -> None:
+        """重启 go2rtc，把已经废掉的生产者连根拔掉（后台线程，见 ``release``）。"""
+        deadline = time.monotonic() + 2.0
+        while True:
+            if time.monotonic() >= deadline:
+                return  # 一直有人在看：留给下次取址按 ``_stale_epoch`` 复位
+            time.sleep(0.2)
+            with self._lock:
+                runtime = self._runtime
+                if runtime is None or not runtime.running:
+                    return
+                busy = runtime.consumers()
+            if busy < 0:
+                return  # 问不出来就别乱重启别人的画面
+            if busy == 0:
+                break
+        with self._lock:
+            runtime = self._runtime
+            if runtime is None or not runtime.running:
+                return
+            if not self._stale_epoch:
+                # 同时停了好几路（监控页「全部停止」）：前面那条线程已经复位过，
+                # 别再为同一个新进程重启一次
+                return
+            if runtime.consumers() != 0:
+                return  # 这一会儿又有人点开了：同理，交给 _stale_epoch
+            timing.mark("go2rtc 重启：中继已关，清掉废生产者")
+            runtime.restart(runtime.sources)
+            self._stale_epoch.clear()
 
     def _stop_runtime(self) -> None:
         if self._runtime is not None:
             timing.mark("停止 go2rtc 子进程")
             self._runtime.stop()
         self._runtime = None
+        # 进程没了，里面那些生产者也就没了，``_stale_epoch`` 的记账全部作废
+        self._stale_epoch.clear()
 
     def shutdown(self) -> None:
         with self._lock:

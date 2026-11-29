@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -633,6 +634,38 @@ def main() -> int:
     page4._start(cell5)
     check("epoch 变了就重取地址，不拿旧端口硬连", called, ["c1"])
     page4.stop_all()
+
+    print("\n15) 进页面不卡 UI：prepare_streams 只是排队，不等 go2rtc")
+    import mihome.ui.monitor_page as mp  # noqa: PLC0415
+
+    slow: list[float] = []
+
+    def slow_prepare(_client, _nodes):
+        slow.append(time.perf_counter())
+        time.sleep(0.6)  # 模拟"正被复位重启占着锁"
+        slow.append(time.perf_counter())
+        return 1
+
+    fake = SimpleNamespace(prepare=slow_prepare)
+    real_service = mp.camera_service
+    mp.camera_service = lambda: fake  # type: ignore[assignment]
+    try:
+        page5 = MonitorPage(store, theme.palette_for("porcelain", "light"))
+        page5.resize(1200, 800)
+        t0 = time.perf_counter()
+        queued = page5.prepare_streams()
+        elapsed = time.perf_counter() - t0
+        check_true("立刻返回排队台数", queued >= 1, str(queued))
+        check_true("主线程不等它", elapsed < 0.1, f"{elapsed * 1000:.0f} ms")
+        deadline = time.perf_counter() + 3
+        while time.perf_counter() < deadline and len(slow) < 1:
+            app.processEvents()
+            time.sleep(0.01)
+        check_true("后台确实去登记了", len(slow) >= 1, f"调用 {len(slow)} 次")
+        page5.stop_all()
+        page5.hide()
+    finally:
+        mp.camera_service = real_service  # type: ignore[assignment]
 
     page.stop_all()
     print()

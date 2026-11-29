@@ -1328,14 +1328,28 @@ class MonitorPage(QWidget):
         self._update_hint()
 
     def prepare_streams(self) -> int:
-        """进页面时把当前家庭的摄像头源一次性登记进 go2rtc。"""
+        """进页面时把当前家庭的摄像头源一次性登记进 go2rtc（返回排队登记的台数）。
+
+        **不在 UI 线程里跑**：``prepare`` 要拿取流服务的锁，而那个锁可能正被
+        "关中继之后的复位重启"占着（0.85 s）；以前同步调，进页面就会卡这么一下
+        （2026-11-29 实测首次进页面 864 ms、复位中 163 ms）。登记失败只影响首格
+        多等一次重启，不影响功能，所以后台跑、不回报。
+
+        顺序也不怕乱：点播放时 ``_work`` 走同一个锁，一定排在这次登记之后。
+        """
         nodes = [s.node for s in self._home_cameras()]
         if not nodes:
             return 0
-        try:
-            return camera_service().prepare(self.store.client, nodes)
-        except Exception:  # noqa: BLE001 - 预置失败只影响首格多等一次重启
-            return 0
+        client = self.store.client
+
+        def job() -> None:
+            try:
+                camera_service().prepare(client, nodes)
+            except Exception:  # noqa: BLE001 - 预置失败只影响首格多等一次重启
+                pass
+
+        threading.Thread(target=job, name="monitor-prepare", daemon=True).start()
+        return len(nodes)
 
     def set_palette(self, palette: theme.Palette) -> None:
         self._p = palette
