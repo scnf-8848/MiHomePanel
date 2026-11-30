@@ -1047,6 +1047,11 @@ RADIUS_BUTTON_SOFT = 10
 RADIUS_SMALL = 12  # 卡内小按钮、导航选中块
 RADIUS_WINDOW = 12  # 窗口外框（无边框窗口的 setMask 遮罩）
 
+#: 竖向滚动条的宽度（逻辑 px），**唯一口径**：``app_qss`` 里的 ``QScrollBar:vertical``
+#: 按它写，要"预留滚动条位置"的布局（详情页两侧留白、监控页左栏宽度、下拉算宽）
+#: 也按它算。以前这个数散在注释里（14 / 20 都出现过），实际一直是 10。
+SCROLLBAR_W = 10
+
 #: 字号（Qt 像素 = dp，两者在这里等价）
 FS_TITLE = 24  # 家庭名 / 页面标题
 FS_SECTION = 18  # 分区标题（房间名）
@@ -1118,7 +1123,7 @@ def app_qss(p: Palette) -> str:
     }}
     QScrollBar:vertical {{
         background: transparent;
-        width: 10px;
+        width: {SCROLLBAR_W}px;
         margin: 4px 2px 4px 0;
     }}
     QScrollBar::handle:vertical {{
@@ -1128,6 +1133,15 @@ def app_qss(p: Palette) -> str:
     }}
     QScrollBar::handle:vertical:hover {{
         background: {rgba(p.text_mute, 0.68)};
+    }}
+    /* 空转（当前不可滚）时把滑块藏掉：``widgets.reserve_scrollbar`` 让竖向滚动条
+       常驻占位，零范围下 Qt 会把滑块拉满整条，透明轨道上就多出一根竖线，比没有
+       滚动条还显眼。``idle`` 属性由那个函数按 ``rangeChanged`` 挂、并重新 polish。
+       规则放在**全局**这里而不是各窗口 QSS 里：占位是通用需求，任何滚动区接上
+       ``reserve_scrollbar`` 就该生效，不必再记得抄一遍。 */
+    QScrollBar[idle="true"]::handle:vertical,
+    QScrollBar[idle="true"]::handle:vertical:hover {{
+        background: transparent;
     }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{

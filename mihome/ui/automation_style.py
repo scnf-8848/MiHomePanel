@@ -17,9 +17,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QWidget, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from . import theme
+from .widgets import reserve_scrollbar as widgets_reserve_scrollbar
 
 #: 规则卡 / 回收站卡统一高度与圆角。以前 108 / 96、r14 / r13 各一套。
 CARD_H = 108
@@ -111,47 +112,9 @@ def tab_focus_only(root: QWidget) -> None:
         btn.setFocusPolicy(Qt.TabFocus)
 
 
-def reserve_scrollbar(scroll: QAbstractScrollArea, *, lock_horizontal: bool = True) -> None:
-    """竖向滚动条**常驻占位**：内容宽度不随「条目多没多到要滚」跳 10px。
-
-    默认的 ``ScrollBarAsNeeded`` 下，条目一多滚动条从无到有，viewport 当场被挤掉
-    10px，卡牌整排缩一圈；删掉两条又弹回原宽——滚动前后卡片宽度不一样（用户 11-13 报）。
-    改成常驻后宽度恒定，卡片不再跟着列表长短变。
-
-    代价是"内容不够高时轨道也在"。Qt 在滚动范围为零时会把滑块拉满整条，透明轨道
-    上就多出一根竖线，比没有滚动条还显眼。所以按 ``rangeChanged`` 给滚动条挂
-    ``idle`` 属性，``common_qss`` 里把 idle 的 handle 画成透明：
-
-    * 能滚 —— 正常滑块；
-    * 不能滚 —— 只剩 10px 透明轨道，看不出任何东西。
-
-    ``QScrollArea`` 和 ``QTableWidget`` / ``QAbstractItemView`` 都是
-    ``QAbstractScrollArea``，三者都能接（列表、回收站、编辑窗、日志表格）。
-
-    ``lock_horizontal`` 默认把横向条关掉——竖向滚动区里横向本来就不该出现。
-    表格例外：列多到放不下时横向条是必需的，传 ``False`` 保留 ``AsNeeded``
-    （横向条只在底下占高度，不影响列宽）。
-
-    四窗都在 ``common_qss`` 末尾拼了那条 idle 规则，所以**只有走 ``common_qss`` 的
-    窗口**能调这个函数；别处要占位得先确认 QSS 里有 ``QScrollBar[idle="true"]``。
-    """
-    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-    if lock_horizontal:
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-    bar = scroll.verticalScrollBar()
-
-    def _sync(*_args: object) -> None:
-        idle = bar.maximum() <= bar.minimum()
-        current = bar.property("idle")
-        if current is not None and bool(current) == idle:
-            return
-        bar.setProperty("idle", idle)
-        # 动态属性改了必须重新 polish，否则 QSS 属性选择器不重算（同 StepBadge）
-        bar.style().unpolish(bar)
-        bar.style().polish(bar)
-
-    bar.rangeChanged.connect(_sync)
-    _sync()
+#: 竖向滚动条常驻占位（实现搬到 ``ui/widgets.py``，四窗 + 详情页共用一份）。
+#: 这里保留名字是为了不动四个窗口的 import；新代码请从 ``ui.widgets`` 取。
+reserve_scrollbar = widgets_reserve_scrollbar
 
 
 def common_qss(p: theme.Palette) -> str:

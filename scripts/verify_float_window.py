@@ -211,8 +211,11 @@ def main() -> int:
     check("点面板 = 算点进弹窗", shield._over_dialog(center), str(center))
 
     print("\n7) 各窗口：面板尺寸仍等于设计的内容尺寸")
+    # 详情页两侧各留一条滚动条（见 detail.py 里 __col 的边距），所以设计宽度
+    # 比原来的 480 多出两条；滚动条本身仍只占右侧 10px。
     cases = [
-        ("详情", DetailDialog(V.make_state(), store, theme.LIGHT), (480, 700)),
+        ("详情", DetailDialog(V.make_state(), store, theme.LIGHT),
+         (480 + 2 * theme.SCROLLBAR_W, 700)),
         ("设置", SettingsDialog(store, theme.LIGHT), (820, 680)),
     ]
     for name, d, want in cases:
@@ -223,6 +226,50 @@ def main() -> int:
               f"{got.width()}x{got.height()}")
         check(f"{name}窗总尺寸多两圈", d.width() == want[0] + 2 * pad,
               f"{d.width()} vs {want[0] + 2 * pad}")
+
+    print("\n7b) 详情页：滚动条出现不能改变内容宽度（用户 11-30 报）")
+    from PySide6.QtWidgets import QScrollArea
+
+    d2 = DetailDialog(V.make_state(), store, theme.LIGHT)
+    # 真机上这份 QSS 是从主窗口继承下来的（``MainWindow.setStyleSheet(app_qss)``），
+    # 离屏这里没有主窗口，得自己挂一份，否则量到的是系统默认滚动条宽度。
+    d2.setStyleSheet(theme.app_qss(theme.LIGHT) + "QDialog{background:transparent;}")
+    d2.show()
+    app.processEvents()
+    scroll = d2.findChild(QScrollArea)
+    check("详情页有滚动区", scroll is not None)
+    bar = scroll.verticalScrollBar()
+    body = scroll.widget()
+    check("竖向滚动条常驻（不随内容多少忽隐忽现）", bar.isVisible(),
+          f"visible={bar.isVisible()}")
+    check("滚动条宽度就是 theme.SCROLLBAR_W", bar.width() == theme.SCROLLBAR_W,
+          f"{bar.width()} vs {theme.SCROLLBAR_W}")
+    # 内容不够高时 Qt 会把滑块拉满整条，透明轨道上多一根竖线；idle 就是拿来
+    # 让 app_qss 把 handle 画成透明的。
+    check("不滚动时挂 idle（handle 画成透明）", bar.property("idle") is True,
+          str(bar.property("idle")))
+    # idle 只挂属性还不够：app_qss 里得有那条规则，否则滑块照样是实心的
+    check("app_qss 里有一条 idle 规则（规则被删了这里会红）",
+          'QScrollBar[idle="true"]' in theme.app_qss(theme.LIGHT))
+    wide = body.width()
+    tall = QWidget()
+    tall.setFixedHeight(2000)
+    d2._col.addWidget(tall)
+    d2._col.invalidate()
+    body.updateGeometry()
+    app.processEvents()
+    app.processEvents()
+    check("内容变高后确实要滚了", bar.maximum() > bar.minimum(),
+          f"{bar.maximum()} > {bar.minimum()}")
+    check("要滚了就把 idle 撤掉", bar.property("idle") is False,
+          str(bar.property("idle")))
+    check("出现滚动条前后内容宽度一致", body.width() == wide,
+          f"{wide} → {body.width()}")
+    margins = d2._col.contentsMargins()
+    check("左右留白对称（右侧那条由滚动条自己占）",
+          margins.left() == margins.right() + bar.width(),
+          f"左 {margins.left()} / 右 {margins.right()} + 条 {bar.width()}")
+    d2.deleteLater()
 
     confirm_dlg = ConfirmDialog("t", "正文", theme.LIGHT, None)
     confirm_dlg.show()

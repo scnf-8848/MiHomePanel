@@ -25,7 +25,14 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLayout, QSizePolicy, QWidget
+from PySide6.QtWidgets import (
+    QAbstractScrollArea,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QSizePolicy,
+    QWidget,
+)
 
 from ..core.climate import SLOTS, Climate
 from ..core.icons import IconCache
@@ -762,6 +769,50 @@ class ToggleSwitch(QWidget):
         self.toggled.emit(self._on)
 
 
+def reserve_scrollbar(scroll: QAbstractScrollArea, *, lock_horizontal: bool = True) -> None:
+    """竖向滚动条**常驻占位**：内容宽度不随「内容高没高到要滚」跳一格。
+
+    默认的 ``ScrollBarAsNeeded`` 下，内容一长滚动条从无到有，viewport 当场被挤掉
+    :data:`theme.SCROLLBAR_W` 个像素，里面的卡片 / 文字整排缩一圈；内容缩回去又
+    弹回原宽——滚动前后宽度不一样（自动化四窗 2026-11-13 用户报，详情页 11-30 报）。
+
+    改成常驻后宽度恒定。代价是"内容不够高时轨道也在"：Qt 在滚动范围为零时会把
+    滑块拉满整条，透明轨道上就多出一根竖线，比没有滚动条还显眼。所以按
+    ``rangeChanged`` 给滚动条挂 ``idle`` 属性，``theme.app_qss`` 里把 idle 的
+    handle 画成透明：
+
+    * 能滚 —— 正常滑块；
+    * 不能滚 —— 只剩一条透明轨道，看不出任何东西。
+
+    ``QScrollArea`` / ``QTableWidget`` / ``QAbstractItemView`` 都是
+    ``QAbstractScrollArea``，三者都能接。
+
+    ``lock_horizontal`` 默认把横向条关掉——竖向滚动区里横向本来就不该出现。
+    表格例外：列多到放不下时横向条是必需的，传 ``False`` 保留 ``AsNeeded``
+    （横向条只在底下占高度，不影响列宽）。
+
+    只要滚动条在**占位宽度**上被算进去了，用的人就还得给另一侧留同样一条，
+    否则内容会偏（详情页的对称留白就是这么做的，见 ``ui/detail.py``）。
+    """
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    if lock_horizontal:
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    bar = scroll.verticalScrollBar()
+
+    def _sync(*_args: object) -> None:
+        idle = bar.maximum() <= bar.minimum()
+        current = bar.property("idle")
+        if current is not None and bool(current) == idle:
+            return
+        bar.setProperty("idle", idle)
+        # 动态属性改了必须重新 polish，否则 QSS 属性选择器不重算（同 StepBadge）
+        bar.style().unpolish(bar)
+        bar.style().polish(bar)
+
+    bar.rangeChanged.connect(_sync)
+    _sync()
+
+
 __all__ = [
     "ElidedLabel",
     "FlowLayout",
@@ -771,6 +822,7 @@ __all__ = [
     "ToggleSwitch",
     "draw_text",
     "draw_text_block",
+    "reserve_scrollbar",
     "rounded_path",
     "theme",
 ]

@@ -53,15 +53,23 @@ from .chrome import (
 )
 from .combo import Combo
 from .ptz_pad import PtzPad
-from .widgets import ElidedLabel, IconProvider, ToggleSwitch, draw_text
+from .widgets import (
+    ElidedLabel,
+    IconProvider,
+    ToggleSwitch,
+    draw_text,
+    reserve_scrollbar,
+)
 
 PAD = 22
 #: 枚举行用轨道时允许的最大自然宽度。按**最小窗口**（内容宽 400）算一次：
-#: 400 − 两侧 PAD 22×2 − 组内边距 18×2 − 竖滚动条 14 − 行内间距 12 = 294，
-#: 再给左侧属性名留四个汉字（56）——剩下 238。
+#: 400 − 两侧 PAD 22×2 − 两侧滚动条留白 10×2 − 组内边距 18×2 − 行内间距 12 = 288，
+#: 再给左侧属性名留四个汉字（56）——剩下 232。
+#: （2026-11-30 起两侧各留一条滚动条，比原来只算右侧那一条又多占 10px，
+#: 所以这个上限从 238 收到 232。窗口最小宽度同时补了两条滚动条，内容宽不变。）
 #: 判据是**静态**的：建行时算一次，不随窗口 resize 重新选控件（重建 editor
 #: 会丢焦点、抖滚动条）。超过就退回下拉：轨道放不下只能截字，下拉能列全。
-SEG_MAX_W = 238
+SEG_MAX_W = 232
 
 # 【取流计时】画面状态的中文名，只用于 core/timing.py 的日志
 _CAM_STATE_NAMES = {
@@ -425,8 +433,11 @@ class DetailDialog(QDialog):
                                   shadow_alpha=shadow_alpha(self._p),
                                   fill=lambda: surface_bg(self._p),
                                   border=lambda: surface_border(self._p))
-        self.resize(*floating_size(480, 700))
-        self.setMinimumSize(*floating_size(400, 460))
+        # 默认 / 最小宽度都比原来多**两条滚动条**：竖向滚动条常驻占位之后，右边
+        # 被它占掉 SCROLLBAR_W、左边为对称再留同样一条（见下面 ``_col`` 的边距），
+        # 两条都要补回来，内容宽度才和以前"没有滚动条时"一样。
+        self.resize(*floating_size(480 + 2 * theme.SCROLLBAR_W, 700))
+        self.setMinimumSize(*floating_size(400 + 2 * theme.SCROLLBAR_W, 460))
 
         outer = QVBoxLayout(self._frame.body)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -442,6 +453,10 @@ class DetailDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # 竖向滚动条**常驻占位**（2026-11-30 用户报）：以前内容一长滚动条冒出来，
+        # 视口当场窄 10px，里面的行、滑条、画面全部重排一遍——看着就是"打开详情页
+        # 抖了一下"。改成常驻后宽度恒定；不能滚时 handle 是透明的，看不出来。
+        reserve_scrollbar(scroll)
         outer.addWidget(scroll, 1)
 
         # 底部只有一行数据新鲜度，左边**留空**：
@@ -451,7 +466,9 @@ class DetailDialog(QDialog):
         foot = QWidget()
         foot.setFixedHeight(30)
         fl = QHBoxLayout(foot)
-        fl.setContentsMargins(PAD, 0, PAD, 0)
+        # 左边和内容一样多留一条滚动条：内容右侧被滚动条占掉 SCROLLBAR_W，右边多留
+        # 同样一条，底部的刷新时间才和内容右边缘对齐。
+        fl.setContentsMargins(PAD + theme.SCROLLBAR_W, 0, PAD + theme.SCROLLBAR_W, 0)
         fl.setSpacing(10)
         fl.addStretch(1)
         self._foot = QLabel("")
@@ -464,7 +481,9 @@ class DetailDialog(QDialog):
         body = QWidget()
         body.setStyleSheet(f"background:{surface_bg(palette)};")
         self._col = QVBoxLayout(body)
-        self._col.setContentsMargins(PAD, PAD, PAD, PAD)
+        # 右侧是常驻的滚动条，左边留同样一条，内容才是居中的（否则整页永远偏左
+        # 一条滚动条的宽度）。窗口宽度已经按"两侧各一条"补过，内容宽度不变。
+        self._col.setContentsMargins(PAD + theme.SCROLLBAR_W, PAD, PAD, PAD)
         self._col.setSpacing(16)
         scroll.setWidget(body)
 

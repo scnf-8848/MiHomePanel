@@ -670,6 +670,9 @@ UI 一行没改。**
   **属性改了必须 `unpolish/polish`**，否则属性选择器不重算。
   参数是 `QAbstractScrollArea`，所以四处都接了：规则列表、回收站、四段式编辑窗
   （`self.area`，③动作一多滚动条一出现就把三段挤窄 10px）、触发日志的 `QTableWidget`。
+  2026-11-30 起实现搬到 `ui/widgets.py`（不再是自动化专属），`automation_style`
+  只做转出口；那条 `idle` 规则也从 `common_qss` 提到 `theme.app_qss`，所以详情页
+  这类不走 `common_qss` 的窗口也能直接用。
   表格传 `lock_horizontal=False` 保留横向条——列多到放不下时它还得能滚，而且它在
   底部只占高度、不影响列宽；竖向那条照常常驻；
 - 说明文字统一 `text_soft`：浅色 `text_mute`(#9CA3AF) 对白卡只有 **2.54:1**，
