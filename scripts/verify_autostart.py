@@ -310,7 +310,7 @@ def _ui_checks() -> None:
         check("副标题写明源码运行不支持",
               "源码运行" in dlg.row_autostart.sub.text(), dlg.row_autostart.sub.text())
         check("开关处于关", dlg.sw_autostart.is_on() is False)
-        check("「启动时进托盘」也跟着灰（自启都用不了）",
+        check("「开机自启时进托盘」也跟着灰（自启都用不了）",
               dlg.sw_start_in_tray.isEnabled() is False)
         check("常规页有「启动时恢复上次退出页面」且默认关",
               dlg.sw_restore_page.is_on() is False)

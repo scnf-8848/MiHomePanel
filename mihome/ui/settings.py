@@ -1158,7 +1158,7 @@ class SettingsDialog(QDialog):
         )
         self.sw_start_in_tray.toggled.connect(self._on_start_in_tray_toggled)
         self.row_start_in_tray = start.add_row(
-            "启动时最小化到系统托盘",
+            "开机自启时最小化到系统托盘",
             self.sw_start_in_tray,
             sub="自启时直接待在托盘里，不弹窗口",
         )
