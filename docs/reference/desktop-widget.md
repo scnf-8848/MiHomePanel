@@ -978,3 +978,49 @@ DefView 子窗口、置顶档本来就最前，都不做。
 场景被删不建卡且槽位不改）、场景槽位编解码 6 项、选卡树「只列启用中的场景」与
 `chosen()` 返回值。截图：`scripts/out/shot_widget_scene.py` → `widget_scene_light.png` /
 `widget_scene_dark_locked.png`（浅色未锁、深色已锁，两种图标都看得出差别）。
+
+### 8.10 详情页被桌面盖掉（2026-11-30，用户报的"消失"）
+
+**症状**（用户原话，贴在贴桌面档）：点任务栏右下角"显示桌面"→ 点挂件里的设备卡片，
+详情页弹出来 → **再点一下桌面，详情页就不见了**。"实际没消失"：挂件点不动（模态还
+开着），手动激活一下别的窗口再最小化，详情页又冒出来，这时关掉它挂件才恢复。而
+"把别的程序一个个最小化回到桌面"时不会出现。
+
+**根因**：资源管理器在"显示桌面"状态下会把 `Progman` 抬到普通窗口之前（它不是
+topmost，只是排在前面；壁纸、`SHELLDLL_DefView`、`SysListView32` 全是它的子孙）。
+普通弹窗因此有两种掉法，表现一样：
+
+1. 弹窗新开时 `SetForegroundWindow` 被前台锁挡掉 → 一开始就在桌面底下
+   （实测 `IsWindowVisible=True`、`GetForegroundWindow` 还是 `Progman`、
+   `WindowFromPoint` 在弹窗中心命中的是 `SysListView32`）；
+2. 弹窗本来在上面，用户点一下桌面 → `Progman` 再抬一次，把它整块盖掉（实测
+   点之前 `dlg_z=4 / Progman=25`，点完 `dlg_z=5 / Progman=4`）。
+
+**窗口并没有隐藏也没有最小化**，所以不能靠"重 show"解决，只能从 z 序下手。
+
+**改法**（`ui/desktop_zorder.py` + `ui/chrome.py`）：
+
+- `zorder.desktop_above(classes, mine)`：纯函数，看 z 序表里第一张桌面窗口是不是排在
+  自己前面；`desktop_covers(hwnd)` 是它的真窗口版本（枚举可见顶层窗口 + 取类名）。
+- `chrome.DesktopKeepAbove`：挂在**每个模态弹窗**上（`exec_with_dim_click` 里建，
+  弹窗销毁它跟着走），每 `DESKTOP_GUARD_MS=400` 看一眼，被桌面盖住就
+  `SetWindowPos(HWND_TOP, NOACTIVATE)` 抬回去。
+- **只认桌面那几类窗口**：别的程序压上来一概不管，否则等于"永远置顶"。
+- **只抢一次前台**：弹窗刚开、前台还是桌面时把焦点要过来（不激活的话 Esc 关不掉，
+  得先用鼠标点一下弹窗）；之后用户再点桌面就只抬 z 序不抢键盘，不然变成"弹窗开着
+  就碰不了桌面"。
+
+**实测**（真机 069a01 / 2194×1234@175%，`Shell.ToggleDesktop` 复现）：
+
+| | 修前 | 修后 |
+|---|---|---|
+| 显示桌面 → 点卡片 | 有时一开就在桌面底下（前台还是 Progman） | 在上面，前台是详情页 |
+| 再点桌面 | `Progman` 抬到 dlg 之上 → 详情页看不见、挂件点不动 | 详情页仍在最上（`dlg_z=4 / Progman=25`） |
+
+教训：**"看不见"不等于"没显示"**。窗口还在、模态还生效、`IsWindowVisible` 还是
+True——只是被桌面这层"永远排在普通窗口前面"的东西盖住了。判这类问题先问
+`WindowFromPoint`/z 序，别急着怀疑 show/hide。
+
+验证：`verify_desktop_widget.py` 加 `test_desktop_covers`（纯函数五档 + 真窗口三档）、
+`test_keep_above_guard`（被盖住要抬、顺便要一次前台、已经在上面不动、再点桌面只抬不抢
+前台、弹窗收了不管）。

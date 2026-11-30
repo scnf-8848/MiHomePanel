@@ -1301,6 +1301,36 @@ ClearType 子像素彩边——13 px 中文笔画边上会带红蓝两色，放�
 
 接线点是 `exec_with_dim_click(dialog)`，新加弹窗请走它而不是裸 `dialog.exec()`。
 
+### 桌面壳挡在前面（"显示桌面"状态，2026-11-30 修）
+
+贴桌面档（`widget_layer = desktop`）的挂件是 `SHELLDLL_DefView` 的子窗口，所以
+从它点开的弹窗天生和桌面那一层挨着。资源管理器在"显示桌面"状态下会把 `Progman`
+抬到**普通窗口之前**——它不是 `WS_EX_TOPMOST`，只是 z 序排在前面，壁纸、DefView、
+`SysListView32` 全是它的子孙。结果模态弹窗有两种掉法：
+
+- 新开时 `SetForegroundWindow` 被前台锁挡掉 → **一开始就在桌面底下**，用户看到
+  的是"点了卡片没反应"（其实弹窗开着，模态已经生效）；
+- 弹窗本来在前面，用户点一下桌面 → `Progman` 再抬一次，把它整块盖掉。
+
+两种表现一样：弹窗"消失"了。它既没 `hide()` 也没最小化，`isVisible()` 和
+`IsWindowVisible` 全程为 True，**只能从 z 序下手**。`DesktopKeepAbove`
+（`mihome/ui/chrome.py`）每 `DESKTOP_GUARD_MS = 400` ms 问一次
+`desktop_zorder.desktop_covers(hwnd)`，被盖住就 `SetWindowPos(HWND_TOP,
+NOACTIVATE)` 抬回去。
+
+两条边界：
+
+- **只认桌面类名**（`Progman / WorkerW / SHELLDLL_DefView / SysListView32`）。
+  别的窗口压住弹窗是正常的窗口切换，不该抢；
+- **前台只抢一次**：抬的过程中如果前台是桌面窗口（`Progman`），顺手
+  `SetForegroundWindow(弹窗)` 让键盘输入落到弹窗上；但用户之后主动切走就不该
+  再抢回来，所以 `_asked_front` 只置位一次。
+
+守卫挂在弹窗自己身上（`DesktopKeepAbove(dialog)`，QObject parent = dialog），
+`finally: guard.stop()`。判定用的 `desktop_above(classes, mine)` 是纯函数，
+`scripts/verify_desktop_widget.py` 直接拿字符串表穷举。实测数字与复现步骤见
+`docs/reference/desktop-widget.md` §8.10。
+
 ### 关掉就销毁（`deleteLater`，2026-11-12 修）
 
 `exec_with_dim_click` 的 `finally` 里现在除了 `shield.hide()`，还会 `dialog.hide()`

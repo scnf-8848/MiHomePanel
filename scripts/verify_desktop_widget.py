@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -33,6 +33,7 @@ from mihome.core.prefs import (  # noqa: E402
     widget_scene_slot,
 )
 from mihome.ui import theme  # noqa: E402
+from mihome.ui.chrome import DesktopKeepAbove  # noqa: E402
 from mihome.ui.desktop_card import (  # noqa: E402
     CARD_H,
     CARD_W,
@@ -155,6 +156,9 @@ class FakeZorder:
         self.attached: list[int] = []
         self.calls: list[str] = []
         self.fg = 0
+        #: 可见顶层窗口的 z 序（从最上层往下）与各自的类名，``desktop_covers`` 用
+        self.order: list[int] = []
+        self.classes: dict[int, str] = {}
 
     def find_defview(self) -> int:
         return self.defview
@@ -194,6 +198,12 @@ class FakeZorder:
 
     def foreground_window(self) -> int:
         return self.fg
+
+    def class_name(self, hwnd: int) -> str:
+        return self.classes.get(hwnd, "")
+
+    def top_windows(self) -> list[int]:
+        return list(self.order)
 
     def set_foreground(self, hwnd: int) -> bool:
         self.calls.append(f"set_foreground:{hwnd}")
@@ -829,6 +839,88 @@ def test_zorder_logic(tmp: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 13b. 桌面把弹窗盖住（2026-11-30 用户报的"详情页消失"）
+# ---------------------------------------------------------------------------
+
+
+def test_desktop_covers(tmp: Path) -> None:
+    """点桌面后 Progman 会排到普通窗口前面，详情页整块掉到桌面底下。"""
+    print("桌面盖住弹窗")
+    # 纯函数：z 序表（从最上层往下）
+    check("自己在桌面之前 → 没被盖",
+          zorder.desktop_above(["Qt6QWindow", "Progman"], 0), False)
+    check("桌面在自己之前 → 被盖",
+          zorder.desktop_above(["Progman", "Qt6QWindow"], 1), True)
+    check("SysListView32 也算桌面",
+          zorder.desktop_above(["Taskbar", "SysListView32", "Qt6QWindow"], 2), True)
+    check("表里没有桌面窗口 → 没被盖",
+          zorder.desktop_above(["Taskbar", "Qt6QWindow", "Browser"], 1), False)
+    check("自己不在表里（没上屏）+ 有桌面 → 当被盖",
+          zorder.desktop_above(["Progman"], None), True)
+
+    old = zorder._api
+    fake = FakeZorder()
+    zorder._api = fake
+    try:
+        dlg = 700
+        fake.classes = {1: "Progman", 2: "SHELLDLL_DefView", dlg: "Qt6120QWindow"}
+        fake.order = [1, dlg]
+        check("查真窗口：Progman 在上面", zorder.desktop_covers(dlg), True)
+        fake.order = [dlg, 1]
+        check("查真窗口：自己在上面", zorder.desktop_covers(dlg), False)
+        fake.alive = False
+        check("句柄都失效了就别乱判", zorder.desktop_covers(dlg), False)
+    finally:
+        zorder._api = old
+
+
+def test_keep_above_guard(tmp: Path) -> None:
+    """弹窗守卫：被桌面盖住才抬，没盖住不动，抬的动作不抢前台。"""
+    print("弹窗守卫")
+    old = zorder._api
+    fake = FakeZorder()
+    zorder._api = fake
+    dlg = QDialog()
+    dlg.resize(200, 120)
+    try:
+        fake.classes = {1: "Progman", 9: "Qt6120QWindow"}
+        dlg.show()
+        QApplication.processEvents()
+        hwnd = int(dlg.winId() or 0)
+        fake.classes[hwnd] = "Qt6120QWindow"
+
+        fake.order = [1, hwnd]
+        fake.fg = 1  # 前台还是桌面
+        guard = DesktopKeepAbove(dlg)
+        guard.start()
+        check_true("被桌面盖住要抬到最前", "set_pos:0" in fake.calls)
+        check_true("顺便把前台要过来（否则 Esc 关不掉）",
+                   f"set_foreground:{hwnd}" in fake.calls)
+        guard.stop()
+
+        fake.calls.clear()
+        fake.order = [hwnd, 1]
+        check("自己已经在上面就别动", guard._check(), False)
+        check("没动手时一次 SetWindowPos 都不发", fake.calls, [])
+
+        # 抬过一次之后，用户再点桌面：只抬 z 序，不再抢键盘
+        fake.calls.clear()
+        fake.order = [1, hwnd]
+        dlg.show()
+        check("再次被盖住仍然要抬", guard._check(), True)
+        check("但不再抢前台", f"set_foreground:{hwnd}" in fake.calls, False)
+        guard.stop()
+
+        dlg.hide()
+        fake.calls.clear()
+        check("弹窗收了就不管", guard._check(), False)
+        check("收了之后不发 SetWindowPos", fake.calls, [])
+    finally:
+        zorder._api = old
+        dlg.deleteLater()
+
+
+# ---------------------------------------------------------------------------
 # 14. 层级切换与看门狗
 # ---------------------------------------------------------------------------
 
@@ -984,6 +1076,8 @@ def main() -> int:
         test_scene_card,
         test_empty_and_update,
         test_zorder_logic,
+        test_desktop_covers,
+        test_keep_above_guard,
         test_layer,
         test_bring_to_front,
         test_close_fallback,

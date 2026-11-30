@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 
 WINDOWS = sys.platform == "win32"
 
@@ -35,6 +36,12 @@ HWND_NOTOPMOST = -2
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
+
+#: 桌面图标层的窗口类名。"显示桌面"状态下资源管理器会把 ``Progman`` 抬到普通窗口
+#: 前面（壁纸、DefView、SysListView32 都是它的子孙），于是普通弹窗会掉到桌面底下。
+DESKTOP_CLASSES = ("Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32")
+
+GW_HWNDNEXT = 2
 #: 重挂之后必须显式带 ``WS_VISIBLE``：``SetParent`` 前后 Qt 可能已经把子窗口的
 #: WS_VISIBLE 清掉（实测挂进 DefView 后 IsWindowVisible=False、Qt 侧仍以为可见），
 #: 结果是"挂是挂上了，桌面上什么都没有"。
@@ -90,6 +97,12 @@ class _NullApi:
     def set_ext_style(self, hwnd: int, add: int = 0, remove: int = 0) -> None:
         return None
 
+    def class_name(self, hwnd: int) -> str:
+        return ""
+
+    def top_windows(self) -> list[int]:
+        return []
+
     def foreground_window(self) -> int:
         return 0
 
@@ -122,6 +135,12 @@ class _Win32Api:
             wintypes.LPCWSTR,
         ]
         u.EnumWindows.restype = wintypes.BOOL
+        u.GetTopWindow.restype = wintypes.HWND
+        u.GetTopWindow.argtypes = [wintypes.HWND]
+        u.GetWindow.restype = wintypes.HWND
+        u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
         u.GetClassNameW.restype = ctypes.c_int
         u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         u.SetParent.restype = wintypes.HWND
@@ -209,6 +228,21 @@ class _Win32Api:
         style = self.user32.GetWindowLongW(self._wt.HWND(hwnd), GWL_EXSTYLE)
         return bool(style & WS_EX_TOPMOST)
 
+    def class_name(self, hwnd: int) -> str:
+        buf = self._ctypes.create_unicode_buffer(64)
+        self.user32.GetClassNameW(self._wt.HWND(hwnd), buf, 64)
+        return buf.value
+
+    def top_windows(self) -> list[int]:
+        """**可见的**顶层窗口，按 z 序从最上层往下。"""
+        out: list[int] = []
+        h = self.user32.GetTopWindow(None)
+        while h:
+            if self.user32.IsWindowVisible(h):
+                out.append(_as_hwnd(h))
+            h = self.user32.GetWindow(h, GW_HWNDNEXT)
+        return out
+
     # -- 写 --------------------------------------------------------------
     def set_parent(self, hwnd: int, parent: int) -> bool:
         wt = self._wt
@@ -284,6 +318,12 @@ def is_window(hwnd) -> bool:
     return bool(hwnd) and bool(_api.is_window(hwnd))
 
 
+def window_class(hwnd) -> str:
+    """窗口类名，拿不到时返回空串。"""
+    hwnd = _as_hwnd(hwnd)
+    return _api.class_name(hwnd) if hwnd else ""
+
+
 def get_parent(hwnd) -> int:
     hwnd = _as_hwnd(hwnd)
     return _api.get_parent(hwnd) if hwnd else 0
@@ -349,15 +389,54 @@ def set_topmost(hwnd, on: bool) -> bool:
 def raise_window(hwnd) -> bool:
     """提到同层最前，但**不激活**。
 
-    普通档专用。挂件是 ``WS_EX_NOACTIVATE`` 窗口（``Qt.WindowDoesNotAcceptFocus``
-    在 Windows 上就是这么实现的），点它不抢焦点是好事，但副作用是系统不会像普通
-    窗口那样因为点击而把它提到前面——被别的窗口压住时就一直压着。所以点下去自己
-    调一次 ``SetWindowPos(HWND_TOP)``：只改 z 序，不动前台窗口。
+    两种用途：
+
+    * 普通档挂件：它是 ``WS_EX_NOACTIVATE`` 窗口（``Qt.WindowDoesNotAcceptFocus``
+      在 Windows 上就是这么实现的），点它不抢焦点是好事，但副作用是系统不会像普通
+      窗口那样因为点击而把它提到前面——被别的窗口压住时就一直压着。所以点下去自己
+      调一次 ``SetWindowPos(HWND_TOP)``：只改 z 序，不动前台窗口。
+    * 盖在桌面之上的模态弹窗：见 ``desktop_covers``。
     """
     hwnd = _as_hwnd(hwnd)
     if not hwnd or not _api.is_window(hwnd):
         return False
     return bool(_api.set_pos(hwnd, HWND_TOP, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+
+
+def desktop_above(classes: Sequence[str], mine: int | None) -> bool:
+    """z 序表（从最上层往下）里，第一张"桌面"窗口是不是排在 ``mine`` 之前。
+
+    纯函数，``verify_desktop_widget.py`` 直接拿字符串表穷举。``mine=None`` 当
+    "自己在表里找不到"：只要出现桌面窗口就算被盖住（窗口没上屏时 caller 不会问）。
+    """
+    for index, name in enumerate(classes):
+        if mine is not None and index == mine:
+            return False
+        if name in DESKTOP_CLASSES:
+            return True
+    return False
+
+
+def desktop_covers(hwnd) -> bool:
+    """桌面的窗口层是不是排在 ``hwnd`` 前面（把它整个盖住了）。
+
+    **为什么要问这一句**（2026-11-30 用户报的"详情页消失"）：资源管理器在"显示
+    桌面"状态下会把 ``Progman`` 抬到普通窗口之前——它不是 topmost，只是排在前面，
+    壁纸、DefView、SysListView32 都是它的子孙。于是从贴桌面挂件点开的模态弹窗
+    有两种落法：新开时没抢到前台 → 一开始就在桌面底下（看不见，但模态照旧生效，
+    挂件点不动）；或者在前面，用户点一下桌面 → ``Progman`` 又被抬一次把它盖掉。
+    两种表现一样：详情页"消失"了，其实窗口还在。
+    """
+    hwnd = _as_hwnd(hwnd)
+    if not hwnd or not _api.is_window(hwnd):
+        return False
+    classes: list[str] = []
+    mine: int | None = None
+    for index, other in enumerate(_api.top_windows()):
+        if other == hwnd:
+            mine = index
+        classes.append(_api.class_name(other))
+    return desktop_above(classes, mine)
 
 
 def set_noactivate(hwnd, on: bool) -> None:
@@ -424,14 +503,22 @@ def watchdog_action(*, layer: str, is_window: bool, parent: int, defview: int) -
 
 __all__ = [
     "DEFAULT_RADIUS",
+    "DESKTOP_CLASSES",
     "WINDOWS",
     "attach_desktop",
     "current_layer",
     "defview",
+    "desktop_above",
+    "desktop_covers",
     "detach_desktop",
+    "foreground_window",
     "get_parent",
     "is_window",
+    "raise_window",
+    "set_foreground",
+    "set_noactivate",
     "set_region",
     "set_topmost",
     "watchdog_action",
+    "window_class",
 ]

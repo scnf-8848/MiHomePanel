@@ -29,6 +29,7 @@ from PySide6.QtCore import (
     QRect,
     QRectF,
     Qt,
+    QTimer,
 )
 from PySide6.QtGui import (
     QColor,
@@ -45,7 +46,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QDialog, QSizePolicy, QWidget
 
-from . import app_icon, theme
+from . import app_icon, desktop_zorder as zorder, theme
 from .widgets import draw_text
 
 BTN_W = 46
@@ -1146,6 +1147,73 @@ class DimClickShield(QWidget):
         event.ignore()
 
 
+#: 模态弹窗被桌面盖住时多久看一次（毫秒）。400 是"肉眼不觉得闪"的上限；
+#: 一次 tick 只枚举十几个可见顶层窗口，代价可以忽略。
+DESKTOP_GUARD_MS = 400
+
+
+class DesktopKeepAbove(QObject):
+    """把模态弹窗钉在桌面图标层之上（2026-11-30 用户报的"详情页消失"）。
+
+    **症状**：贴桌面档的挂件里点设备卡片 → 详情页弹出来 → 再点一下桌面，详情页
+    就不见了；它没关（挂件点不动，因为模态还在），点一下别的窗口再最小化，详情页
+    又冒出来。
+
+    **根因**：资源管理器在"显示桌面"状态下把 ``Progman`` 抬到普通窗口前面（壁纸、
+    DefView、SysListView32 都是它的子孙）。普通弹窗有两种落法，都掉到桌面底下：
+
+    * 弹窗新开时没抢到前台（``SetForegroundWindow`` 被前台锁挡了）→ 一开始就在
+      桌面底下，用户看到的只是"点了没反应"；
+    * 弹窗本来在上面，用户点一下桌面 → ``Progman`` 再抬一次，把它整块盖掉。
+
+    窗口本身没隐藏也没最小化（``IsWindowVisible`` 一直是 True），所以**只能从 z 序
+    下手**：每 :data:`DESKTOP_GUARD_MS` 看一眼，桌面层排在自己前面就 ``HWND_TOP``
+    抬回去。
+
+    两条边界：
+
+    * **只认桌面那几类窗口**。别的程序压上来一概不管——那就成了"永远置顶"，
+      弹窗开着的时候用户没法看别的东西。
+    * **只抢一次前台**。弹窗刚开、前台还是桌面时把焦点要过来（否则 Esc 关不掉，
+      得先用鼠标点一下弹窗）；之后用户再点桌面就只抬 z 序不抢键盘，不然变成
+      "弹窗开着就碰不了桌面"。
+    """
+
+    def __init__(self, dialog: QWidget) -> None:
+        super().__init__(dialog)
+        self._dialog = dialog
+        self._asked_front = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(DESKTOP_GUARD_MS)
+        self._timer.timeout.connect(self._check)
+
+    def start(self) -> None:
+        """弹窗 show 之后调（``exec`` 的循环里排一次 0 ms 定时器）。"""
+        self._check()
+        self._timer.start()
+
+    def stop(self) -> None:
+        self._timer.stop()
+
+    def _check(self) -> bool:
+        """被桌面盖住就抬回去。返回这一轮有没有动手（方便测试断言）。"""
+        if not self._dialog.isVisible():
+            return False
+        hwnd = int(self._dialog.winId() or 0)
+        if not hwnd or not zorder.desktop_covers(hwnd):
+            return False
+        self._claim_foreground(hwnd)
+        return zorder.raise_window(hwnd)
+
+    def _claim_foreground(self, hwnd: int) -> None:
+        if self._asked_front:
+            return
+        fg = zorder.foreground_window()
+        if fg and zorder.window_class(fg) in zorder.DESKTOP_CLASSES:
+            zorder.set_foreground(hwnd)
+        self._asked_front = True
+
+
 def exec_with_dim_click(dialog: QDialog) -> int:
     """模态执行弹窗，顺便让"点外侧压暗区"等同 Esc。
 
@@ -1165,9 +1233,14 @@ def exec_with_dim_click(dialog: QDialog) -> int:
     if shield is None:
         shield = DimClickShield(dialog)
         dialog._dim_click_shield = shield
+    # 桌面层会不会把弹窗盖掉：从贴桌面挂件点开的弹窗正好撞上资源管理器的
+    # "显示桌面"状态，见 ``DesktopKeepAbove``。挂在弹窗上，弹窗没了它跟着走。
+    guard = DesktopKeepAbove(dialog)
     try:
+        QTimer.singleShot(0, guard.start)  # show 之后才量得到 z 序
         return dialog.exec()
     finally:
+        guard.stop()
         shield.hide()
         dialog.hide()
         dialog.deleteLater()
@@ -1175,6 +1248,8 @@ def exec_with_dim_click(dialog: QDialog) -> int:
 __all__ = [
     "BAR_H",
     "DIM_ALPHA",
+    "DESKTOP_GUARD_MS",
+    "DesktopKeepAbove",
     "DimClickShield",
     "DimOverlay",
     "SHADOW_DY",
