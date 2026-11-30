@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QWidget  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -33,7 +33,8 @@ from mihome.core.prefs import (  # noqa: E402
     widget_scene_slot,
 )
 from mihome.ui import theme  # noqa: E402
-from mihome.ui.chrome import DesktopKeepAbove  # noqa: E402
+from mihome.ui import chrome  # noqa: E402
+from mihome.ui.chrome import OutsideClickDismiss  # noqa: E402
 from mihome.ui.desktop_card import (  # noqa: E402
     CARD_H,
     CARD_W,
@@ -159,6 +160,7 @@ class FakeZorder:
         #: 可见顶层窗口的 z 序（从最上层往下）与各自的类名，``desktop_covers`` 用
         self.order: list[int] = []
         self.classes: dict[int, str] = {}
+        self.rects: dict[int, tuple[int, int, int, int]] = {}
 
     def find_defview(self) -> int:
         return self.defview
@@ -204,6 +206,9 @@ class FakeZorder:
 
     def top_windows(self) -> list[int]:
         return list(self.order)
+
+    def window_rect(self, hwnd: int) -> tuple[int, int, int, int]:
+        return self.rects.get(hwnd, (0, 0, 0, 0))
 
     def set_foreground(self, hwnd: int) -> bool:
         self.calls.append(f"set_foreground:{hwnd}")
@@ -874,49 +879,93 @@ def test_desktop_covers(tmp: Path) -> None:
         zorder._api = old
 
 
-def test_keep_above_guard(tmp: Path) -> None:
-    """弹窗守卫：被桌面盖住才抬，没盖住不动，抬的动作不抢前台。"""
-    print("弹窗守卫")
+def test_outside_click_dismiss(tmp: Path) -> None:
+    """开窗只抬一次；挂件场景下点弹窗外面就关，主窗口场景不关。"""
+    print("点弹窗外面就关")
+    # 纯函数：物理像素的点在不在矩形外
+    check("矩形内", zorder.point_outside((15, 25), (10, 20, 100, 200)), False)
+    check("左边外", zorder.point_outside((5, 25), (10, 20, 100, 200)), True)
+    check("右下边界算外（半开区间）",
+          zorder.point_outside((100, 200), (10, 20, 100, 200)), True)
+    check("量不出矩形就别误关", zorder.point_outside((5, 5), (0, 0, 0, 0)), False)
+
     old = zorder._api
+    old_watch = chrome.click_watch
     fake = FakeZorder()
+    watched: list[int] = []
+    unwatched: list[str] = []
+
+    class FakeWatch:
+        @staticmethod
+        def watch(hwnd, on_click):
+            watched.append(hwnd)
+            return True
+
+        @staticmethod
+        def unwatch(on_click):
+            unwatched.append("unwatch")
+
     zorder._api = fake
-    dlg = QDialog()
+    chrome.click_watch = FakeWatch
+    host = QWidget()
+    dlg = QDialog(host)
     dlg.resize(200, 120)
+    closes: list[str] = []
+    dlg.reject = lambda: closes.append("reject")  # type: ignore[method-assign]
     try:
-        fake.classes = {1: "Progman", 9: "Qt6120QWindow"}
+        host.show()
         dlg.show()
         QApplication.processEvents()
         hwnd = int(dlg.winId() or 0)
-        fake.classes[hwnd] = "Qt6120QWindow"
-
+        fake.classes = {1: "Progman", hwnd: "Qt6120QWindow"}
+        fake.rects[hwnd] = (100, 100, 300, 220)
         fake.order = [1, hwnd]
-        fake.fg = 1  # 前台还是桌面
-        guard = DesktopKeepAbove(dlg)
-        guard.start()
-        check_true("被桌面盖住要抬到最前", "set_pos:0" in fake.calls)
-        check_true("顺便把前台要过来（否则 Esc 关不掉）",
-                   f"set_foreground:{hwnd}" in fake.calls)
-        guard.stop()
+        fake.fg = 1
 
+        # ① 开窗那一下被桌面盖住 → 抬一次，并要一次前台（否则 Esc 关不掉）
+        guard = OutsideClickDismiss(dlg)
+        guard.start()
+        check_true("开局被盖住要抬到最前", "set_pos:0" in fake.calls)
+        check_true("顺便把前台要过来", f"set_foreground:{hwnd}" in fake.calls)
+        check("顺便挂上左键监听", watched, [hwnd])
+
+        # ② 已经在上面就一次都不动（不再周期性抬层，按显示桌面才会老实收起）
         fake.calls.clear()
         fake.order = [hwnd, 1]
-        check("自己已经在上面就别动", guard._check(), False)
+        check("自己已在上面就别动", guard._raise_once(), False)
         check("没动手时一次 SetWindowPos 都不发", fake.calls, [])
 
-        # 抬过一次之后，用户再点桌面：只抬 z 序，不再抢键盘
-        fake.calls.clear()
-        fake.order = [1, hwnd]
-        dlg.show()
-        check("再次被盖住仍然要抬", guard._check(), True)
-        check("但不再抢前台", f"set_foreground:{hwnd}" in fake.calls, False)
-        guard.stop()
+        # ③ 主窗口不在场（挂件 / 托盘）：点弹窗外面就关
+        host.hide()
+        QApplication.processEvents()
+        check("点弹窗外面 → 关掉", guard._on_click(900, 900), True)
+        QApplication.processEvents()
+        check("确实走了 reject", closes, ["reject"])
+        check("关过就不再走第二次", guard._on_click(900, 900), False)
+        check("没重复 reject", closes, ["reject"])
 
-        dlg.hide()
-        fake.calls.clear()
-        check("弹窗收了就不管", guard._check(), False)
-        check("收了之后不发 SetWindowPos", fake.calls, [])
+        # ④ 点在弹窗里不关（拖滑条、点视频都算里面）
+        closes.clear()
+        guard2 = OutsideClickDismiss(dlg)
+        guard2.start()
+        check("点在弹窗里 → 不关", guard2._on_click(150, 150), False)
+        QApplication.processEvents()
+        check("没走到 reject", closes, [])
+
+        # ⑤ 主窗口在场：点击层铺在它上面，这条不管
+        host.show()
+        QApplication.processEvents()
+        check("主窗口在场 → 不自动关", guard2._on_click(900, 900), False)
+        QApplication.processEvents()
+        check("没走到 reject", closes, [])
+
+        # ⑥ stop 之后撤销监听
+        guard2.stop()
+        check("stop 撤销监听", unwatched, ["unwatch"])
     finally:
         zorder._api = old
+        chrome.click_watch = old_watch
+        host.deleteLater()
         dlg.deleteLater()
 
 
@@ -1077,7 +1126,7 @@ def main() -> int:
         test_empty_and_update,
         test_zorder_logic,
         test_desktop_covers,
-        test_keep_above_guard,
+        test_outside_click_dismiss,
         test_layer,
         test_bring_to_front,
         test_close_fallback,

@@ -42,6 +42,8 @@ SWP_NOACTIVATE = 0x0010
 DESKTOP_CLASSES = ("Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32")
 
 GW_HWNDNEXT = 2
+
+
 #: 重挂之后必须显式带 ``WS_VISIBLE``：``SetParent`` 前后 Qt 可能已经把子窗口的
 #: WS_VISIBLE 清掉（实测挂进 DefView 后 IsWindowVisible=False、Qt 侧仍以为可见），
 #: 结果是"挂是挂上了，桌面上什么都没有"。
@@ -103,6 +105,9 @@ class _NullApi:
     def top_windows(self) -> list[int]:
         return []
 
+    def window_rect(self, hwnd: int) -> tuple[int, int, int, int]:
+        return (0, 0, 0, 0)
+
     def foreground_window(self) -> int:
         return 0
 
@@ -143,6 +148,8 @@ class _Win32Api:
         u.IsWindowVisible.argtypes = [wintypes.HWND]
         u.GetClassNameW.restype = ctypes.c_int
         u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowRect.restype = wintypes.BOOL
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u.SetParent.restype = wintypes.HWND
         u.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
         u.GetParent.restype = wintypes.HWND
@@ -242,6 +249,12 @@ class _Win32Api:
                 out.append(_as_hwnd(h))
             h = self.user32.GetWindow(h, GW_HWNDNEXT)
         return out
+
+    def window_rect(self, hwnd: int) -> tuple[int, int, int, int]:
+        r = self._wt.RECT()
+        if not self.user32.GetWindowRect(self._wt.HWND(hwnd), self._ctypes.byref(r)):
+            return (0, 0, 0, 0)
+        return (int(r.left), int(r.top), int(r.right), int(r.bottom))
 
     # -- 写 --------------------------------------------------------------
     def set_parent(self, hwnd: int, parent: int) -> bool:
@@ -462,6 +475,26 @@ def foreground_window() -> int:
     return _api.foreground_window()
 
 
+def window_rect(hwnd) -> tuple[int, int, int, int]:
+    """窗口的**物理像素**矩形 ``(left, top, right, bottom)``，量不到时全 0。"""
+    hwnd = _as_hwnd(hwnd)
+    return _api.window_rect(hwnd) if hwnd else (0, 0, 0, 0)
+
+
+def point_outside(point, rect) -> bool:
+    """物理像素的"点在矩形外"。纯函数。
+
+    矩形量不出来（全 0 / 宽高为负）时返回 ``False``：**宁可不关，也不要误关**。
+    """
+    if not rect or len(rect) != 4:
+        return False
+    left, top, right, bottom = rect
+    if right <= left or bottom <= top:
+        return False
+    x, y = point
+    return not (left <= x < right and top <= y < bottom)
+
+
 def set_foreground(hwnd) -> bool:
     """把前台还给某个窗口（提层之后用：挂件不接键盘，不该把焦点留在自己身上）。"""
     hwnd = _as_hwnd(hwnd)
@@ -514,6 +547,7 @@ __all__ = [
     "foreground_window",
     "get_parent",
     "is_window",
+    "point_outside",
     "raise_window",
     "set_foreground",
     "set_noactivate",
@@ -521,4 +555,5 @@ __all__ = [
     "set_topmost",
     "watchdog_action",
     "window_class",
+    "window_rect",
 ]

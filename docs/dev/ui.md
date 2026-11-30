@@ -1303,33 +1303,43 @@ ClearType 子像素彩边——13 px 中文笔画边上会带红蓝两色，放�
 
 ### 桌面壳挡在前面（"显示桌面"状态，2026-11-30 修）
 
-贴桌面档（`widget_layer = desktop`）的挂件是 `SHELLDLL_DefView` 的子窗口，所以
-从它点开的弹窗天生和桌面那一层挨着。资源管理器在"显示桌面"状态下会把 `Progman`
-抬到**普通窗口之前**——它不是 `WS_EX_TOPMOST`，只是 z 序排在前面，壁纸、DefView、
-`SysListView32` 全是它的子孙。结果模态弹窗有两种掉法：
+贴桌面档（`widget_layer = desktop`）的挂件是 `SHELLDLL_DefView` 的子窗口，所以从它
+点开的弹窗天生和桌面那一层挨着。资源管理器在"显示桌面"状态下会把 `Progman` 抬到
+**普通窗口之前**——它不是 `WS_EX_TOPMOST`，只是 z 序排在前面，壁纸、DefView、
+`SysListView32` 全是它的子孙。于是弹窗有两种掉法：
 
-- 新开时 `SetForegroundWindow` 被前台锁挡掉 → **一开始就在桌面底下**，用户看到
-  的是"点了卡片没反应"（其实弹窗开着，模态已经生效）；
+- 新开时 `SetForegroundWindow` 被前台锁挡掉 → **一开始就在桌面底下**，用户看到的
+  是"点了卡片没反应"（其实弹窗开着，模态已经生效）；
 - 弹窗本来在前面，用户点一下桌面 → `Progman` 再抬一次，把它整块盖掉。
 
-两种表现一样：弹窗"消失"了。它既没 `hide()` 也没最小化，`isVisible()` 和
-`IsWindowVisible` 全程为 True，**只能从 z 序下手**。`DesktopKeepAbove`
-（`mihome/ui/chrome.py`）每 `DESKTOP_GUARD_MS = 400` ms 问一次
-`desktop_zorder.desktop_covers(hwnd)`，被盖住就 `SetWindowPos(HWND_TOP,
-NOACTIVATE)` 抬回去。
+两种表现一样：弹窗"消失"了。它既没 `hide()` 也没最小化（`IsIconic` 一直是 False），
+`isVisible()` / `IsWindowVisible` 全程为 True。`OutsideClickDismiss`
+（`mihome/ui/chrome.py`）只做两件事：
 
-两条边界：
+1. **开窗抬一次**：`desktop_covers(hwnd)` 为真才 `SetWindowPos(HWND_TOP,
+   NOACTIVATE)`，顺手把前台要过来（否则 Esc 关不掉）。**之后不再周期性抬层**——
+   上一版每 400 ms 抬一次，用户按"显示桌面"时窗口被系统收起又被顶回来，肉眼就是
+   "闪一下"。
+2. **点外面就关**：主窗口不在场（挂件 / 托盘）时，`DimClickShield` 铺在主窗口上、
+   看不见也收不到点击，改用 `mihome/ui/click_watch.py`（Raw Input，
+   `RIDEV_INPUTSINK`）监听左键：按下位置在弹窗矩形外就 `reject()`。**不吞点击**，
+   点击照常落到目标窗口。
 
-- **只认桌面类名**（`Progman / WorkerW / SHELLDLL_DefView / SysListView32`）。
-  别的窗口压住弹窗是正常的窗口切换，不该抢；
-- **前台只抢一次**：抬的过程中如果前台是桌面窗口（`Progman`），顺手
-  `SetForegroundWindow(弹窗)` 让键盘输入落到弹窗上；但用户之后主动切走就不该
-  再抢回来，所以 `_asked_front` 只置位一次。
+为什么不用别的判据（都实测过）：
 
-守卫挂在弹窗自己身上（`DesktopKeepAbove(dialog)`，QObject parent = dialog），
-`finally: guard.stop()`。判定用的 `desktop_above(classes, mine)` 是纯函数，
-`scripts/verify_desktop_widget.py` 直接拿字符串表穷举。实测数字与复现步骤见
-`docs/reference/desktop-widget.md` §8.10。
+- **`GetAsyncKeyState` 的"自上次调用以来按下过"位**：会被 Qt 自己的嵌套事件循环
+  读掉——同一进程里单独开定时器能轮询到合成点击，一进 `exec()` 恒为 False；
+- **`QEvent.WindowDeactivate`**：弹窗不在前台时根本不会有失活事件（挂件档的后台
+  窗口点卡片，弹窗常常抢不到前台），而且 Alt+Tab 也会触发，太滥；
+- **按"被桌面盖住"判**：正常桌面状态下点桌面**不会**把 `Progman` 抬到普通窗口上面
+  （只有"显示桌面"状态才会），会漏掉最常见的那一半。
+
+边界：**主窗口在场时这条不生效**——那种情况下点击层铺在主窗口上、本来就是好的，而且
+按"显示桌面"只是把整个程序收起（回来弹窗还在），不该顺手关掉。守卫挂在弹窗自己身上
+（`OutsideClickDismiss(dialog)`，QObject parent = dialog），`finally: guard.stop()`
+撤销监听。判定用的 `desktop_above(classes, mine)` 与 `point_outside(point, rect)` 都是
+纯函数，`scripts/verify_desktop_widget.py` 直接拿字符串表 / 坐标穷举。实测数字与复现
+步骤见 `docs/reference/desktop-widget.md` §8.10。
 
 ### 关掉就销毁（`deleteLater`，2026-11-12 修）
 

@@ -46,7 +46,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QDialog, QSizePolicy, QWidget
 
-from . import app_icon, desktop_zorder as zorder, theme
+from . import app_icon, click_watch, desktop_zorder as zorder, theme
 from .widgets import draw_text
 
 BTN_W = 46
@@ -1056,12 +1056,7 @@ class DimClickShield(QWidget):
 
         嵌套时（详情页里再弹确认框）弹窗的 parent 是上一层弹窗，一直往上是主窗口。
         """
-        w = self._dialog.parentWidget()
-        if w is None:
-            return None
-        while w.parentWidget() is not None:
-            w = w.parentWidget()
-        return w
+        return outermost_window(self._dialog.parentWidget())
 
     def _stack(self) -> list[QWidget]:
         """当前这一层弹窗 + 它自己开的独立子窗口。
@@ -1147,56 +1142,63 @@ class DimClickShield(QWidget):
         event.ignore()
 
 
-#: 模态弹窗被桌面盖住时多久看一次（毫秒）。400 是"肉眼不觉得闪"的上限；
-#: 一次 tick 只枚举十几个可见顶层窗口，代价可以忽略。
-DESKTOP_GUARD_MS = 400
+def outermost_window(w: QWidget | None) -> QWidget | None:
+    """往上找到最外层那个窗口（主窗口）。嵌套弹窗的 parent 是上一层弹窗。"""
+    while w is not None and w.parentWidget() is not None:
+        w = w.parentWidget()
+    return w
 
 
-class DesktopKeepAbove(QObject):
-    """把模态弹窗钉在桌面图标层之上（2026-11-30 用户报的"详情页消失"）。
+class OutsideClickDismiss(QObject):
+    """点弹窗外面（包括桌面）就关掉它——**不靠把弹窗钉在最前面**（2026-11-30）。
 
-    **症状**：贴桌面档的挂件里点设备卡片 → 详情页弹出来 → 再点一下桌面，详情页
-    就不见了；它没关（挂件点不动，因为模态还在），点一下别的窗口再最小化，详情页
-    又冒出来。
+    **要解决的两个症状**（同一个根因：资源管理器在"显示桌面"状态下把 ``Progman``
+    抬到普通窗口之前，壁纸 / DefView / SysListView32 都是它的子孙）：
 
-    **根因**：资源管理器在"显示桌面"状态下把 ``Progman`` 抬到普通窗口前面（壁纸、
-    DefView、SysListView32 都是它的子孙）。普通弹窗有两种落法，都掉到桌面底下：
+    * 贴桌面档挂件里点设备卡片 → 详情页一开就落在桌面底下（没抢到前台），用户看到
+      的是"点了没反应"，其实模态已经生效、挂件点不动；
+    * 弹窗本来在上面，用户点一下桌面 → 被盖掉，变成"看不见但没关"，挂件也点不动。
 
-    * 弹窗新开时没抢到前台（``SetForegroundWindow`` 被前台锁挡了）→ 一开始就在
-      桌面底下，用户看到的只是"点了没反应"；
-    * 弹窗本来在上面，用户点一下桌面 → ``Progman`` 再抬一次，把它整块盖掉。
+    **为什么不定期抬层**：上一版每 400 ms ``SetWindowPos(HWND_TOP)`` 抬一次，用户的
+    反馈是"主窗口开着详情页时按显示桌面，程序先收起又出现，闪一下"——那是守卫在跟
+    系统对着干。现在只做两件事：
 
-    窗口本身没隐藏也没最小化（``IsWindowVisible`` 一直是 True），所以**只能从 z 序
-    下手**：每 :data:`DESKTOP_GUARD_MS` 看一眼，桌面层排在自己前面就 ``HWND_TOP``
-    抬回去。
+    1. **开窗抬一次**：只有一出现就发现自己在桌面底下时才抬（同时把前台要过来，
+       否则 Esc 关不掉）。此后按"显示桌面"它跟普通窗口一样老实收起。
+    2. **点外面就关**：主窗口不在场（挂件 / 托盘场景）时，`DimClickShield` 铺在主
+       窗口上、看不见也收不到点击，所以改用 ``click_watch``（Raw Input）监听左键：
+       按下位置在弹窗矩形外就 ``reject()``。**不吞那一下点击**——点击照常落到目标
+       窗口上，我们只是顺手把弹窗关了。
 
-    两条边界：
+    为什么不是"被桌面盖住就关"：正常桌面状态下点桌面**不会**把 ``Progman`` 抬到普通
+    窗口上面（只有"显示桌面"状态才会），按 z 序判会漏掉这种情况；而且那样按"显示
+    桌面"就会直接关掉详情页，不如"谁点的算谁"。
 
-    * **只认桌面那几类窗口**。别的程序压上来一概不管——那就成了"永远置顶"，
-      弹窗开着的时候用户没法看别的东西。
-    * **只抢一次前台**。弹窗刚开、前台还是桌面时把焦点要过来（否则 Esc 关不掉，
-      得先用鼠标点一下弹窗）；之后用户再点桌面就只抬 z 序不抢键盘，不然变成
-      "弹窗开着就碰不了桌面"。
+    **主窗口在场时这条不生效**：那种情况下点击层铺在主窗口上、本来就是好的；而且
+    按"显示桌面"只会把整个程序收起，回来弹窗还在。
     """
 
-    def __init__(self, dialog: QWidget) -> None:
+    def __init__(self, dialog: QDialog) -> None:
         super().__init__(dialog)
         self._dialog = dialog
         self._asked_front = False
-        self._timer = QTimer(self)
-        self._timer.setInterval(DESKTOP_GUARD_MS)
-        self._timer.timeout.connect(self._check)
+        self._dismissed = False
+        self._watching = False
 
     def start(self) -> None:
-        """弹窗 show 之后调（``exec`` 的循环里排一次 0 ms 定时器）。"""
-        self._check()
-        self._timer.start()
+        """弹窗 show 之后调（``exec`` 循环里排一次 0 ms 定时器）。"""
+        self._raise_once()
+        hwnd = int(self._dialog.winId() or 0)
+        if hwnd:
+            self._watching = click_watch.watch(hwnd, self._on_click)
 
     def stop(self) -> None:
-        self._timer.stop()
+        if self._watching:
+            click_watch.unwatch(self._on_click)
+            self._watching = False
 
-    def _check(self) -> bool:
-        """被桌面盖住就抬回去。返回这一轮有没有动手（方便测试断言）。"""
+    def _raise_once(self) -> bool:
+        """开窗那一下如果落在桌面底下，抬上来一次。返回有没有动手。"""
         if not self._dialog.isVisible():
             return False
         hwnd = int(self._dialog.winId() or 0)
@@ -1204,6 +1206,25 @@ class DesktopKeepAbove(QObject):
             return False
         self._claim_foreground(hwnd)
         return zorder.raise_window(hwnd)
+
+    def _on_click(self, x: int, y: int) -> bool:
+        """Raw Input 报来一次左键按下（物理像素）。点在弹窗外就关掉这一层。"""
+        if self._dismissed or not self._dialog.isVisible():
+            return False
+        anchor = outermost_window(self._dialog)
+        if anchor is not None and anchor.isVisible():
+            return False
+        hwnd = int(self._dialog.winId() or 0)
+        if not hwnd or not zorder.point_outside((x, y), zorder.window_rect(hwnd)):
+            return False
+        self._dismissed = True
+        # 别在原生事件回调里直接关窗（会重入 Qt 的窗口销毁逻辑），排到下一轮
+        QTimer.singleShot(0, self._dismiss_now)
+        return True
+
+    def _dismiss_now(self) -> None:
+        if self._dialog.isVisible():
+            self._dialog.reject()
 
     def _claim_foreground(self, hwnd: int) -> None:
         if self._asked_front:
@@ -1233,9 +1254,10 @@ def exec_with_dim_click(dialog: QDialog) -> int:
     if shield is None:
         shield = DimClickShield(dialog)
         dialog._dim_click_shield = shield
-    # 桌面层会不会把弹窗盖掉：从贴桌面挂件点开的弹窗正好撞上资源管理器的
-    # "显示桌面"状态，见 ``DesktopKeepAbove``。挂在弹窗上，弹窗没了它跟着走。
-    guard = DesktopKeepAbove(dialog)
+    # 桌面层会不会把弹窗盖掉 / 用户点了外面要不要关：从贴桌面挂件点开的弹窗正好撞上
+    # 资源管理器的"显示桌面"状态，见 ``OutsideClickDismiss``。挂在弹窗上，弹窗没了
+    # 它跟着走。
+    guard = OutsideClickDismiss(dialog)
     try:
         QTimer.singleShot(0, guard.start)  # show 之后才量得到 z 序
         return dialog.exec()
@@ -1248,8 +1270,7 @@ def exec_with_dim_click(dialog: QDialog) -> int:
 __all__ = [
     "BAR_H",
     "DIM_ALPHA",
-    "DESKTOP_GUARD_MS",
-    "DesktopKeepAbove",
+    "OutsideClickDismiss",
     "DimClickShield",
     "DimOverlay",
     "SHADOW_DY",
@@ -1261,6 +1282,7 @@ __all__ = [
     "dialog_bar_bg",
     "exec_with_dim_click",
     "floating_size",
+    "outermost_window",
     "rounded_path",
     "shadow_alpha",
     "surface_bg",
