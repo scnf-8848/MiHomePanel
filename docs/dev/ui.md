@@ -1107,6 +1107,34 @@ registered_with_shell() -> bool      # mihome/ui/tray.py
 干净结束进程的入口（`quit_requested` 信号 → `MainWindow.quit_app`），没有它用户
 只能去任务管理器。设置页那句说明也跟着改成"关窗后收进桌面挂件；挂件没开则退出程序"。
 
+### 关窗路径不能被"已删对象"打断（2026-12-02 真机）
+
+用户报"点右上角 X 关不掉程序"。终端里其实是两段 traceback，**都出在
+`closeEvent` → `hide_to_tray` → `_release_camera_sessions` 这一段**：
+
+1. `close_all_playbacks()` → `window.close()` →
+   `RuntimeError: Internal C++ object (PlaybackWindow) already deleted`。
+   根因是**回放窗口的 parent 是详情页**（`PlaybackWindow(..., parent=self)`），
+   详情页 `deleteLater` 会把子窗口连坐销毁；Python 这边的 wrapper 和 `_OPEN` 里的
+   weakref 都还在（`ref()` 不返回 `None`），于是 `close()` 直接炸。
+   `_OPEN_POPOUTS`（独立窗口）是同一个形状，同轮一起修。
+2. `click_watch._Watcher.unwatch` 用 **`is`** 比较 bound method：每次取
+   `self._on_click` 都是新对象，`is` 永远不相等，`OutsideClickDismiss.stop()`
+   从来没真摘掉过监听。弹窗销毁后栈里还留着它的回调，此后**每一次左键按下**都在
+   `chrome.py::_on_click` 的 `self._dialog.isVisible()` 上抛一次 RuntimeError。
+
+改法三条，缺一条就还会复发：
+
+- `close_all_playbacks` / `close_all_popouts`：遍历时用 `shiboken6.isValid` 判 C++
+  对象是否还活着，死引用直接丢；`close()` 外面再包一层 `RuntimeError`（判活与关闭
+  之间还有窗口可能被销毁）。
+- `unwatch`：`is` → `==`（bound method 的 `==` 比 `__self__` 与 `__func__`）。
+- `_dispatch`：调用回调包 `RuntimeError`，命中就 `pop` 那一层并写一行 `ui` 日志——
+  将来还有别的地方忘了 `unwatch`，最多丢一层监听，不会把每次点击都变成异常。
+
+回归：`scripts/verify_close_guard.py`（9 项，离屏）。**别用真实窗口测**——这里要的是
+"对象已经没了"，真窗口还在时怎么调都是好的。
+
 ### 诊断落 `%TEMP%`：数据目录写不进去时，日志也一起没了
 
 **同一轮暴露的真问题**：用户双击 exe 弹「设置无法保存」，而 `logs/prefs.log` 里

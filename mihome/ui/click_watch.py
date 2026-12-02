@@ -25,6 +25,8 @@ from typing import Callable
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject
 
+from ..core import applog
+
 WINDOWS = sys.platform == "win32"
 
 WM_INPUT = 0x00FF
@@ -177,8 +179,12 @@ class _Watcher(QObject):
         return True
 
     def unwatch(self, on_click: Callable[[int, int], None]) -> None:
+        # **必须是 ``==`` 不是 ``is``**：每次取 ``self._on_click`` 都会新建一个
+        # bound method 对象，``is`` 永远不相等，于是 ``stop()`` 从来没真的摘掉过，
+        # 栈里一直留着已销毁弹窗的回调（2026-12-02 关不掉窗口的根因）。
+        # bound method 的 ``==`` 比的是 ``__self__`` 与 ``__func__``，正好对。
         for index in range(len(self._stack) - 1, -1, -1):
-            if self._stack[index][1] is on_click:
+            if self._stack[index][1] == on_click:
                 del self._stack[index]
                 break
         else:
@@ -219,7 +225,18 @@ class _Watcher(QObject):
         pt = wt.POINT()
         if not u.GetCursorPos(ctypes.byref(pt)):
             return
-        self._stack[-1][1](int(pt.x), int(pt.y))
+        try:
+            self._stack[-1][1](int(pt.x), int(pt.y))
+        except RuntimeError:
+            # 回调绑的窗口已经被 Qt 销毁（PySide 的 bound method 不会自动失效，
+            # 调用时才炸 "Internal C++ object already deleted"）。不摘掉的话，
+            # 此后**每一次左键按下**都会在这里抛一次，还会把原生事件回调带崩：
+            # 用户看到的就是"点关闭按钮没反应"（2026-12-02 真机）。
+            self._stack.pop()
+            applog.log("ui", "点击监听：绑定的窗口已销毁，已摘掉这一层")
+            if not self._stack:
+                self._unregister()
+                self._teardown_filter()
 
 
 _watcher: _Watcher | None = None

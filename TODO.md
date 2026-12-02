@@ -113,6 +113,19 @@
 
 ## 最近完成（2026-11-15 ~ 12-02）
 
+- **点 X 关不掉程序：两处"已删对象"（2026-12-02 真机）**：终端 traceback 指向
+  `closeEvent → hide_to_tray → _release_camera_sessions`，两段都是 RuntimeError。
+  ① `close_all_playbacks()` 对**已被详情页连坐销毁**的 `PlaybackWindow` 调 `close()`
+  （回放窗口的 parent 是详情页）；`_OPEN_POPOUTS` 同形，一起修。改成 `shiboken6.isValid`
+  判活 + `close()` 包 RuntimeError。② `click_watch._Watcher.unwatch` 用 `is` 比较 bound
+  method，永远不相等 → `stop()` 从来没真摘掉监听，弹窗销毁后每次左键按下都在
+  `chrome.py::_on_click` 的 `self._dialog.isVisible()` 上抛一次。改成 `==`，并给
+  `_dispatch` 加 RuntimeError 兜底（摘掉那一层 + 写 `ui` 日志）。
+  新增 `scripts/verify_close_guard.py`（9 项，离屏）。门禁：**全套 73 个 verify 0 失败**，
+  ruff `F,E9` 干净。→ `docs/dev/ui.md`「关窗路径不能被已删对象打断」
+  现场取证办法：`AttachConsole` 到 `cmd.exe` + `ReadConsoleOutputCharacterW` 读终端
+  屏幕缓冲（本次就是靠它拿到 traceback 的，见当日日志）。
+
 - **只走远程中继：局域网直连整条删除（2026-12-02 用户要求）**：用户原话"不要走局域网，
   直接把摄像头的局域网部分删掉，只走远程"，并在选项里选了**彻底删掉**（不是"只强制走远程、
   保留代码"）。删掉的东西：`core/camera.py` 的 `PROBE_PORT` / `_PROBE_QUERY` / `_PROBE_REPLY`

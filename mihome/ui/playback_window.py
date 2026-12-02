@@ -45,13 +45,34 @@ _WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日
 
 _OPEN: list[weakref.ReferenceType[PlaybackWindow]] = []
 
+try:  # 回放窗口的 parent 是详情页，详情页 deleteLater 会把它连坐销毁
+    from shiboken6 import isValid as _cpp_alive
+except ImportError:  # pragma: no cover - 正常安装一定有
+    def _cpp_alive(obj: object) -> bool:
+        return True
+
 
 def close_all_playbacks() -> None:
-    """主窗口退出时把所有回放窗口一起收掉。"""
-    alive = [w for ref in list(_OPEN) if (w := ref()) is not None]
+    """主窗口退出时把所有回放窗口一起收掉。
+
+    这里必须判 C++ 侧是否还活着：窗口的 parent 是详情页，关掉详情页时 Qt 会把
+    子窗口一起销毁，而 Python 这边的 wrapper 和 ``_OPEN`` 里的 weakref 都还在
+    （``ref()`` 不返回 None），直接 ``close()`` 会抛
+    ``Internal C++ object (PlaybackWindow) already deleted``——它在
+    ``MainWindow.closeEvent`` 里被调用，于是**点 X 关不掉程序**（2026-12-02 真机）。
+    """
+    alive = []
+    for ref in list(_OPEN):
+        window = ref()
+        if window is None or not _cpp_alive(window):
+            continue
+        alive.append(window)
     _OPEN[:] = [weakref.ref(w) for w in alive]
     for window in alive:
-        window.close()
+        try:
+            window.close()
+        except RuntimeError:  # 判活与关闭之间又被销毁了
+            pass
 
 
 def _hhmmss(ts: int) -> str:

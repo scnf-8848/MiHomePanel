@@ -29,13 +29,32 @@ PTZ_MARGIN = 12
 #: 当前存在的独立窗口。主窗口最小化/退出时要连它一起收掉。
 _OPEN_POPOUTS: list[weakref.ReferenceType[CameraPopoutWindow]] = []
 
+try:  # 独立窗口的 parent 是详情页，详情页销毁会把它连坐
+    from shiboken6 import isValid as _cpp_alive
+except ImportError:  # pragma: no cover - 正常安装一定有
+    def _cpp_alive(obj: object) -> bool:
+        return True
+
 
 def close_all_popouts() -> None:
-    """关掉所有独立窗口（含已经脱离详情页自己持有的）。"""
-    alive = [w for w in (ref() for ref in _OPEN_POPOUTS) if w is not None]
+    """关掉所有独立窗口（含已经脱离详情页自己持有的）。
+
+    判活理由同 ``playback_window.close_all_playbacks``：wrapper 还在、C++ 对象
+    已被 parent 带走时，``close()`` 会抛 RuntimeError，而调用方是
+    ``MainWindow.closeEvent``——抛出去就等于"点 X 关不掉"（2026-12-02 真机）。
+    """
+    alive = []
+    for ref in list(_OPEN_POPOUTS):
+        window = ref()
+        if window is None or not _cpp_alive(window):
+            continue
+        alive.append(window)
     _OPEN_POPOUTS[:] = [weakref.ref(w) for w in alive]
     for window in alive:
-        window.close()
+        try:
+            window.close()
+        except RuntimeError:  # 判活与关闭之间又被销毁了
+            pass
 
 
 class CameraPopoutWindow(QWidget):
