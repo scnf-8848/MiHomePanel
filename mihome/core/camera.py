@@ -1283,10 +1283,23 @@ class CameraService:
         self._runtime = None
 
     def shutdown(self) -> None:
-        with self._lock:
+        # 退出路径上**不能无限等锁**：后台的 ``open()`` 可能正握着它做 relay
+        # 握手（正常 2–4 秒，不通时 20 秒）。用户从托盘退出时会看到"点了没反应"，
+        # 和"关回放窗口卡死"是同一类事故（2026-12-02 真机）。拿不到锁就只收
+        # go2rtc 子进程、跳过 relay——进程马上就没了，socket 交给 OS 回收，
+        # 比让界面卡住好。
+        if not self._lock.acquire(timeout=2.0):
+            timing.mark("程序退出：取流服务忙，只收子进程")
+            runtime = self._runtime
+            if runtime is not None:
+                runtime.stop()
+            return
+        try:
             timing.mark("程序退出：收 go2rtc 与 relay")
             self._stop_runtime()
             self._close_relay()
+        finally:
+            self._lock.release()
 
     def stream_hint(self) -> str:
         """画面中断的"人话"解释；判断不出来就给空串，让控件用默认文案。"""

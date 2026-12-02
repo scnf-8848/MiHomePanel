@@ -113,6 +113,28 @@
 
 ## 最近完成（2026-11-15 ~ 12-02）
 
+- **回放播不了的真因是 relay 单客户端槽 + 加载中点关闭卡死（2026-12-02 深夜，真机探针）**：
+  用户复报"还是不能正常播放录像"，并要求看日志。日志里 `go2rtc.log` 是 **0 字节**
+  （说明 RTSP 请求压根没让 go2rtc 报错），`camera.log` 里也没有 `回放打不开` 那行——
+  两条证据一起指向"根本没走到 go2rtc 的拨号失败"。写探针按真实顺序跑：
+  ① 复用读索引那条 relay 起回放 → RTSP **DESCRIBE 15.00 秒超时**（再等也一样）；
+  ② `reset_relay` 换一条新隧道 → **0.78 秒 200 OK**；
+  ③ 端到端（索引 → reset → `open(playback=)` → `QMediaPlayer ?video`）**2.25 秒出首帧**，
+  2960×1666。
+  机制：`core/relay.py` 的 `_from_client` 只有一个 `self._client` 槽（记最后说话的端口），
+  而补丁的 `Records()` 结束只关 socket、不发 `MSG_CLOSE`，那条 UDP 会话还挂着；go2rtc 在
+  `AddConsumer` 里同步 `Dial()` 且**不设超时**，于是永远等不到回包。
+  → `PlaybackWindow._load_worker` 拿到索引**先 `reset_relay` 再 emit**；
+  `_SESSION_SETTLE` 1.5 → 0.4 秒；首帧看门狗到点若从没出过画面也自动换隧道重试；
+  **热跳成功不再置 `_played_ok`**（只代表请求被受理）。
+  另：**加载中点关闭卡死整个程序**——`closeEvent` 同步调 `set_live`，要拿
+  `CameraService._lock`，而起播线程的 `open()` 正握着它做 relay 握手。改成 daemon 线程
+  （`_restore_live`），`reset_relay` 也搬进 `_open_worker(fresh=True)`；`shutdown()` 改
+  `acquire(timeout=2.0)`（拿不到只收子进程）。现场那个孤儿 `go2rtc.exe`（占 1984/8554）
+  就是杀进程留下的，`cleanup_stale()` 下次启动会收掉。
+  门禁：**73 个 verify 0 失败**（playback_window 44→49：加"读完索引就换隧道"
+  "关窗不等锁"），ruff `F,E9` 干净。→ `docs/dev/camera.md`「回放一直在加载」第 2 点已
+  重写（含 15 s / 0.78 s / 2.25 s 三个数）、新增「在正在打开时点关闭，整个程序卡死」
 - **回放报 "Invalid data found"：查清 404 的真相（2026-12-02 深夜）**：用户报
   `Failed reading RTSP data: Error number -138` +
   `Invalid data found when processing input`。本地起 go2rtc 实例实测两件事：

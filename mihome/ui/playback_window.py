@@ -113,9 +113,10 @@ class PlaybackWindow(QWidget):
     #: 起播重试前等多久（秒）。比读索引那档长：设备刚被读索引用过一条 MISS 会话，
     #: 侧释放要几秒，拨号太快会被当成"还有一条在推"直接拒绝。
     _OPEN_DELAYS = (1.5, 3.0)
-    #: 读完索引到起回放之间至少隔多久（秒）。补丁里的 ``Records`` 只关 socket、
-    #: 不发 MSG_CLOSE，设备侧的会话要靠自己超时释放；这段时间内起回放会被拒。
-    _SESSION_SETTLE = 1.5
+    #: 读完索引到起回放之间至少隔多久（秒）。**收索引后必须换隧道**（见
+    #: ``_load_worker``），换完设备侧那条会话就被 MSG_CLOSE 放掉了，所以这里
+    #: 只需要给 go2rtc 的流 DELETE 留一点点时间，不再需要原来的 1.5 秒。
+    _SESSION_SETTLE = 0.4
 
     def __init__(
         self,
@@ -427,6 +428,19 @@ class PlaybackWindow(QWidget):
             except Exception as exc:  # noqa: BLE001 - 线程里不能把异常吞掉不报
                 last = f"{type(exc).__name__}: {exc}"
                 continue
+            # 读完索引**必须换一条新隧道**（2026-12-02 深夜实测）：
+            # 读索引用的是 relay 上的一条 UDP 会话，而 relay 只有一个"回给谁"的
+            # 槽位（记住最后说话的那个 127.0.0.1 端口），补丁里的 ``Records``
+            # 结束又只关 socket、不发 MSG_CLOSE。于是紧接着起回放时，go2rtc 的
+            # producer 拨号永远等不到回包——RTSP 连 DESCRIBE 都不返回，Qt 只能
+            # 在 30 秒后报 ``Invalid data found``。实测同一段录像：
+            #   复用读索引那条隧道 → DESCRIBE 15.00 s 超时
+            #   reset_relay 换新隧道 → DESCRIBE 0.78 s 返回 200 OK
+            # 换隧道顺手给 relay 发 MSG_CLOSE，设备那边才真的把会话放掉。
+            try:
+                service.reset_relay(self._did)
+            except Exception:  # noqa: BLE001 - 换隧道失败也要把列表交出去
+                pass
             self._loaded.emit(token, records, "")
             return
         if tries > 1:
@@ -550,7 +564,8 @@ class PlaybackWindow(QWidget):
             base = self._view.position()
             if service.jump_playback(self._did, seg.start, seg.duration):
                 self._seg_base = base
-                self._played_ok = True
+                # **别在这里置 ``_played_ok``**：热跳只是"换段请求被受理"，
+                # 画面还没出来。置了的话首帧看门狗超时后就不再自动重铺源了。
                 self._arm_watch(15000)
                 return
         self._open_tries = 0
@@ -568,14 +583,21 @@ class PlaybackWindow(QWidget):
         else:
             self._reopen(seg)
 
-    def _reopen(self, seg: RecordSegment) -> None:
-        """铺源 + 打开这一段（``_play`` 起播和起播重试都走这里）。"""
+    def _reopen(self, seg: RecordSegment, *, fresh: bool = False) -> None:
+        """铺源 + 打开这一段（``_play`` 起播和起播重试都走这里）。
+
+        ``fresh`` = 先换一条新隧道再铺源（起播重试）。换隧道要拿取流服务锁，
+        所以**只能在这个后台线程里做**——主线程上等这把锁就是卡死（它可能正被
+        上一次的 relay 握手占着）。
+        """
         self._token += 1
         token = self._token
         self._status.setText(f"{_hhmmss(seg.start)} 正在打开…")
         # 取流这一段（relay 握手 + 拨号）本身就要几秒，给宽一点再看门狗
         self._arm_watch(30000)
-        threading.Thread(target=self._open_worker, args=(token, seg), daemon=True).start()
+        threading.Thread(
+            target=self._open_worker, args=(token, seg, fresh), daemon=True
+        ).start()
 
     def _retry_open(self) -> None:
         """起播失败后自动重来：**换隧道 + 重铺源**，不是在同一个死地址上重连。
@@ -595,18 +617,14 @@ class PlaybackWindow(QWidget):
         self._status.setText(
             f"没连上，正在重试（{self._open_tries + 1}/{self._OPEN_ATTEMPTS + 1}）…"
         )
-        self._arm_watch(30000)
-        QTimer.singleShot(int(delay * 1000), self._reopen_after_reset)
+        self._arm_watch(20000)
+        QTimer.singleShot(int(delay * 1000), self._retry_reopen)
 
-    def _reopen_after_reset(self) -> None:
-        seg = self._current
-        if self._closing or seg is None:
+    def _retry_reopen(self) -> None:
+        """重试的延时到了：换隧道重铺源（``_current`` 可能已被换段 / 关窗清掉）。"""
+        if self._closing or self._current is None:
             return
-        try:
-            camera_service().reset_relay(self._did)
-        except Exception:  # noqa: BLE001 - 清理失败不该拦住重试
-            pass
-        self._reopen(seg)
+        self._reopen(self._current, fresh=True)
 
     def _give_up(self, seg: RecordSegment) -> None:
         """自动重试用完了：说清原因（go2rtc 侧原话翻译过），并露出重试按钮。"""
@@ -647,6 +665,13 @@ class PlaybackWindow(QWidget):
         if self._closing or self._current is None:
             return
         if self._view.state == CameraView.PLAYING:
+            return
+        # 从没出过画面：多半是 producer 的 Dial 挂在一条脏隧道上——go2rtc 在
+        # ``Stream.AddConsumer`` 里**同步**拨号且不设超时，拨不通就一路挂到
+        # 客户端放弃（2026-12-02 实测：15 秒都等不到 DESCRIBE 的响应）。这种情况
+        # 换隧道重铺源才救得回来，让用户点重试只是把同一件事再手动做一次。
+        if not self._played_ok and self._open_tries < self._OPEN_ATTEMPTS:
+            self._retry_open()
             return
         reason = camera_service().last_stream_error(self._did)
         if not reason:
@@ -697,9 +722,16 @@ class PlaybackWindow(QWidget):
         self._prog_row.hide()
         self._time.setText("--:--")
 
-    def _open_worker(self, token: int, seg: RecordSegment) -> None:
+    def _open_worker(self, token: int, seg: RecordSegment, fresh: bool = False) -> None:
+        service = camera_service()
+        if fresh:
+            # 换隧道必须在后台做（要拿取流服务锁）。半死的 relay 上重铺一万次
+            # 也是同一个 404，所以先把它关掉——close 会顺手给 relay 发 MSG_CLOSE。
+            try:
+                service.reset_relay(self._did)
+            except Exception:  # noqa: BLE001 - 清理失败不该拦住重试
+                pass
         try:
-            service = camera_service()
             url = service.open(
                 self._client,
                 self._node,
@@ -778,10 +810,22 @@ class PlaybackWindow(QWidget):
         except RuntimeError:
             pass
         if self._did:
-            try:
-                # 换回直播源：流名不变、观看位不变，下次进详情页直接能用。
-                camera_service().set_live(self._did)
-            except Exception:  # noqa: BLE001 - 关窗失败不该拦住退出
-                pass
+            # **绝不能在这里同步调 ``set_live``**：它要拿取流服务锁，而此刻后台的
+            # ``_open_worker`` 很可能正握着那把锁做 relay 握手（正常 2–4 秒，不通
+            # 时 20 秒）。在 ``closeEvent`` 里等锁 = 主线程冻结，窗口关不掉、整个
+            # 程序像死机（2026-12-02 真机：列表加载中点关闭直接卡死，最后只能杀
+            # 进程）。丢给后台线程，关闭路径上一步都不等。
+            threading.Thread(
+                target=self._restore_live, args=(self._did,), daemon=True
+            ).start()
         super().closeEvent(event)
         self.closed.emit()
+
+    @staticmethod
+    def _restore_live(did: str) -> None:
+        """把这一路换回直播源（后台线程；失败也不影响退出）。"""
+        try:
+            # 换回直播源：流名不变、观看位不变，下次进详情页直接能用。
+            camera_service().set_live(did)
+        except Exception:  # noqa: BLE001 - 关窗收尾失败不该拦住退出
+            pass

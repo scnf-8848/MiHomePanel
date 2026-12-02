@@ -157,6 +157,16 @@ def main() -> int:
             any(c[0] == "prepare_index" for c in service.calls[:at]),
             str(service.calls),
         )
+        # 读完索引必须立刻换隧道（2026-12-02 真机）：读索引用的是 relay 上的一条
+        # UDP 会话，补丁里的 Records 结束只关 socket、不发 MSG_CLOSE，而 relay 只有
+        # 一个"回给谁"的槽位——复用这条隧道起回放时 go2rtc 的 Dial 永远等不到回包，
+        # DESCRIBE 15 秒都不返回。实测换隧道后 0.78 秒就 200 OK。
+        after = service.calls[at + 1:]
+        check(
+            "读完索引就换隧道",
+            bool(after) and after[0][0] == "reset_relay",
+            str(after[:3]),
+        )
         check("天节点 2 个", tree.topLevelItemCount() == 2, str(tree.topLevelItemCount()))
         check("不画 Qt 自带分支箭头", not tree.rootIsDecorated())
         check("双击不自动展开（整行点击才是开关）", not tree.expandsOnDoubleClick())
@@ -226,26 +236,30 @@ def main() -> int:
                   str(service.calls))
             service.playback_source = False
 
-            # 刚读完索引就点段：设备侧的会话还没释放（补丁里的 Records 只关
-            # socket、不发 MSG_CLOSE），先等 _SESSION_SETTLE 再拨，别去撞。
+            # 刚读完索引就点段：先等一下再拨。这段等待已经从 1.5 秒压到 0.4 秒
+            # ——读索引结束时 `_load_worker` 已经换过隧道（读完索引就 reset），
+            # 设备侧那条会话被 MSG_CLOSE 放掉了，不需要再靠超时硬等。
             win._loaded_at = time.monotonic()
             opens = len([c for c in service.calls if c[0] == "open"])
             win._view._state = pw.CameraView.IDLE
             win._play(service._records[2])
-            pump(app, 0.4)
+            pump(app, 0.15)
             check("刚读完索引先等一下",
                   len([c for c in service.calls if c[0] == "open"]) == opens,
                   str(service.calls))
-            pump(app, 1.4)
+            pump(app, 0.5)
             check("等够了才拨号",
                   len([c for c in service.calls if c[0] == "open"]) == opens + 1,
                   str(service.calls))
             win._loaded_at = 0.0
 
-            # 看门狗：到点还没画面就明说 + 露出重试（否则加载圈转一辈子）
+            # 看门狗：到点还没画面。**额度用完**就明说 + 露出重试（否则加载圈
+            # 转一辈子）；还有额度时先换隧道自动重试（下面单独一条）。
             win._current = RecordSegment(1796212649, 60)
             win._view._state = pw.CameraView.LOADING
             win._retry.hide()
+            win._open_tries = win._OPEN_ATTEMPTS
+            win._played_ok = False
             win._on_frame_timeout()
             check("没画面要说清楚", "没出来" in win._status.text(), win._status.text())
             check("没画面露出重试", not win._retry.isHidden())
@@ -264,6 +278,17 @@ def main() -> int:
             check("重试重播这一段",
                   len([c for c in service.calls if c[0] == "records"]) == before,
                   str(service.calls))
+
+            # 还有额度时看门狗不能只写一行字：go2rtc 在 AddConsumer 里同步拨号
+            # 且不设超时，脏隧道上谁都等不到回应——必须换隧道重铺源。
+            win._current = RecordSegment(1796212649, 60)
+            win._played_ok = False
+            win._open_tries = 0
+            win._view._state = pw.CameraView.LOADING
+            win._on_frame_timeout()
+            check("没画面先自动换隧道重试",
+                  "重试" in win._status.text(), win._status.text())
+            win._current = None  # 撤掉待办，别让延时任务真的重铺源
 
         # 进度条：总长取索引里的时长（RTSP 的 duration() 是 -1），当前进度要减掉
         # 热跳留的基线——热跳不重连，播放器 position 是整条会话的累计值。
@@ -303,8 +328,30 @@ def main() -> int:
         check("seek 无效则只读", not win._seek_ok and not win._prog.isEnabled())
 
         win.close()
-        pump(app, 0.2)
+        pump(app, 0.3)
         check("关窗换回直播", any(c[0] == "set_live" for c in service.calls), str(service.calls))
+
+        # 卡死复现：列表还在加载时点关闭。``set_live`` 要拿取流服务锁，而那一刻
+        # 后台的 open() 很可能正握着它做 relay 握手（2–4 秒，不通时 20 秒）。
+        # 以前在 closeEvent 里同步调，主线程直接冻住——窗口关不掉、整个程序像
+        # 死机，最后只能杀进程（2026-12-02 真机）。
+        slow = FakeService()
+
+        def slow_live(did: str) -> None:
+            time.sleep(1.0)
+            slow.calls.append(("set_live", did))
+
+        slow.set_live = slow_live  # type: ignore[method-assign]
+        pw.camera_service = lambda: slow  # type: ignore[assignment]
+        win3 = pw.PlaybackWindow(
+            FakeClient(), FakeNode(), theme.palette_for("light", "light"), accent="#3D7EFF"
+        )
+        win3._view.play = lambda url: None  # type: ignore[method-assign]
+        pump(app, 1.2)
+        started = time.monotonic()
+        win3.close()
+        took = time.monotonic() - started
+        check("关窗不等锁（set_live 甩到后台）", took < 0.5, f"{took:.2f}s")
 
         # 偶发超时要自动重试：第一次 records() 抛 device_timeout，第二次成功。
         # 重试前必须换一条新 relay（reset_relay：release 只挂闲置 TTL，会把半死的

@@ -731,7 +731,7 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
 1. **打开回放窗口不再 `playbacks().release()`**：那会连 relay 一起关，而窗口一开就要
    用 relay 读索引——等于"刚拆掉马上重建"，白付 2–4 秒，还常撞上设备没断干净的空隙。
    现在只 `self._camera.stop()` + `playbacks().forget()`：播放器停了，go2rtc 的消费者
-   没了，设备那条 MISS 会话自己散；relay 留着给索引和第一段用。
+   没了，设备那条 MISS 会话自己散。relay 只用来**读索引**，读完立刻换新一条（见下面第 2 点）。
 2. **换段优先热跳，不看播放器状态**：原来只在 `PLAYING/LOADING/PAUSED` 时走
    `jump_playback`，其余情况走 `open()`，而 `open()` 是 `set_source` = DELETE + PUT =
    **新开一条 MISS 会话**。设备同一时刻只认一条，新那条就一直卡在初连上直到超时。
@@ -757,21 +757,55 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
    + `explain_stream_error()` 把 `401` / `i/o timeout` / `no route` 这些翻成人话；
    `_give_up()` 还会把"原因 + go2rtc 尾部 8 行"写进 `logs/camera.log`，用户只要说
    "看不了"就能定位到哪一步断。
-2. **读完索引马上起回放，是一次结构性撞击**。补丁里的 `Client.Records()` 结束只
-   `defer client.Close()`（关 socket），**不发 `MSG_CLOSE`**——`cs2` 包里 `msgClose = 0xF0`
-   只在收包时被 skip，代码里从来没有主动发过。设备侧的会话要靠自己超时才释放。
-   所以"列表刚出来 1 秒内点第一段"几乎必被拒。
-   → `_SESSION_SETTLE = 1.5` 秒：`_on_loaded` 记 `_loaded_at`，`_play` 首次起播时若
-   距读完不足 1.5 秒就先等够再拨（期间状态行照常写"正在打开…"）。
-   → 仍然失败就自动重铺源：`_retry_open()` 先 `reset_relay(did)` 换隧道、再 `open(playback=)`
-   重新 PUT，最多 2 次、间隔 1.5 / 3.0 秒（半死 relay 上重铺一万次也是同一个 404）。
+2. **读完索引马上起回放，撞的是 relay 的单客户端槽，不只是"设备会话没释放"**（2026-12-02
+   深夜实测，推翻上一版"等 1.5 秒就好"的判断）。补丁里的 `Client.Records()` 结束只
+   `defer client.Close()`（关 socket），**不发 `MSG_CLOSE`**（`cs2` 的 `msgClose = 0xF0`
+   只在收包时被 skip，代码里从来没主动发过）；而 `core/relay.py` 的 `_from_client` 只有
+   一个 `self._client` 槽——记住**最后说话的那个** 127.0.0.1 端口，设备回来的包全发给它。
+   于是读索引那条 UDP 会话还挂着、紧接着的 producer 拨号就永远收不到回包：
+   go2rtc 在 `AddConsumer` 里同步 `Dial()` 且**不设超时**，RTSP 连 DESCRIBE 都不返回。
+   → 现在 `PlaybackWindow._load_worker` **拿到索引就先 `reset_relay(did)`**（换一条新
+   隧道；`session.close()` 顺手给 relay 发 `MSG_CLOSE`，设备那边才真的放掉会话），
+   再 `emit` 把列表交给界面。同一段录像实测：
+
+   | 做法 | RTSP DESCRIBE |
+   |---|---|
+   | 复用读索引那条隧道 | **15.00 s 超时**（往后再等也一样） |
+   | `reset_relay` 换新隧道 | **0.78 s 返回 200 OK** |
+
+   端到端（索引 → reset → open(playback) → QMediaPlayer `?video`）：**2.25 秒出首帧**，
+   2960×1666。
+   → `_SESSION_SETTLE` 因此从 1.5 秒降到 **0.4 秒**：换隧道已经把设备侧会话主动关掉了，
+   不需要再靠超时硬等。**别再把它调回去当"解决方案"**——它治不了单槽冲突。
+   → 仍然失败就自动重铺源：`_retry_open()` 里的 `reset_relay` 在**后台线程**做
+   （`_open_worker(..., fresh=True)`），主线程只排定时器；在 `closeEvent` 里等这把锁就是
+   卡死。最多 2 次、间隔 1.5 / 3.0 秒。
+   → 首帧看门狗到点（15 / 20 秒）若**从没出过画面**，也走同一条重试，不再只写一行字
+   让人点按钮：Dial 挂在脏隧道上等下去永远没结果。
    → `CameraView.set_auto_reconnect(0)`：回放不要"重连同一个已经死掉的地址"，那次重连
    只会再吃一个 404；换隧道这件事归回放窗口管。只有**从没出过画面**才算"没打开"会重试，
-   播过再断是另一回事（`_played_ok`）。
+   播过再断是另一回事（`_played_ok`；**热跳成功不再置这个标记**——热跳只代表请求被受理）。
 
 顺带：`[qt WARN] Unknown hw device type "none"` 是 Qt 不认识我们用来关硬解的
 `QT_FFMPEG_DECODING_HW_DEVICE_TYPES=none`（见 `ui/camera_view.py` 顶部），纯噪声，
 已进 `core/applog.py` 的 `_QT_KNOWN_NOISE`。
+
+**在「正在打开」时点关闭，整个程序卡死（2026-12-02 真机，与上面同一个根）**：
+`PlaybackWindow.closeEvent` 原来同步调 `camera_service().set_live(did)`，而它要拿
+`CameraService._lock`——那一刻起播线程的 `open()` 正握着这把锁做 relay 握手（正常
+2–4 秒，不通时 20 秒）。主线程在关闭路径上等锁 = 窗口关不掉、标题栏点不动、整个程序
+像死机，最后只能杀进程（现场留下一个孤儿 `go2rtc.exe`：`runtime.json` 里的 pid 还在
+监听 1984/8554，程序却没了）。
+
+- `set_live` 甩到 daemon 线程（`PlaybackWindow._restore_live`），关闭路径一步都不等；
+  `verify_playback_window.py` 用"让 set_live 睡 1 秒，量 `close()` 耗时 < 0.5 秒"钉住。
+- 同一条道理：`_retry_open` 的 `reset_relay` 也搬进后台（`_open_worker(..., fresh=True)`），
+  主线程只排 `QTimer`。
+- **红线**：主线程（尤其 `closeEvent` / 按钮回调）不许调任何拿 `CameraService._lock`
+  的方法——`open` / `release` / `reset_relay` / `records` / `prepare_index` / `set_live`。
+  这些只允许出现在工作线程里。`shutdown()` 已改成 `acquire(timeout=2.0)`：拿不到就只
+  收 go2rtc 子进程、跳过 relay（进程都要没了，socket 交给 OS），免得从托盘退出时"点了
+  没反应"。
 
 **读索引前还要把流铺回去（2026-12-02 第二次真机，`unknown stream`）**：上面第 1 步的
 `playbacks().release()` 走远程时会连 relay 一起关，`CameraService.release()` 顺手把
@@ -794,8 +828,8 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
 读索引必让出 / 热跳降级 / 三态探测 / 铺源四种情形 / go2rtc 侧真因的读取与翻译，
 48 项）、`scripts/verify_playback_window.py`
 （三级懒加载 / 点行展开与箭头 / 点段走 open / 在播与"已是回放源"都走热跳 / 首帧看门狗 /
-重试重播这一段 / 失败自动重试 / 离线不重试 / 读完索引先等会话释放 / 起播失败自动换隧道
-重铺源 / 重试用完说真原因，46 项）、
+重试重播这一段 / 失败自动重试 / 离线不重试 / **读完索引就换隧道** / 看门狗先自动换隧道 /
+**关窗不等锁（set_live 甩到后台）** / 起播失败自动换隧道重铺源 / 重试用完说真原因，49 项）、
 `scripts/verify_camera_release.py`（流立刻删、relay 闲置到期才关、期间重开复用）、
 `scripts/verify_camera_autoplay.py`（详情页不自动起流）。
 真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
