@@ -76,8 +76,9 @@ class FakeRuntime:
     def has_stream(self, did: str) -> bool:
         return f"cam_{did}" in self.live
 
-    def set_source(self, src: CameraSource) -> str:
+    def set_source(self, src: CameraSource, *, playback: tuple[int, int] | None = None) -> str:
         self.puts.append(src)
+        self.playbacks = [*getattr(self, "playbacks", []), playback]
         self.sources = [s for s in self.sources if s.did != src.did]
         self.sources.append(src)
         self.live.add(f"cam_{src.did}")

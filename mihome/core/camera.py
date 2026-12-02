@@ -372,6 +372,21 @@ class CameraSource:
     port: int = 0
 
 
+@dataclass(frozen=True)
+class RecordSegment:
+    """存储卡录像的一段。``start`` 是 Unix 秒，且**必须**原样回传给设备——
+    起回放时给一个不在索引里的起点，设备不回数据，读超时会把整条连接弄死。
+    """
+
+    start: int
+    duration: int
+    event: bool = False
+
+    @property
+    def end(self) -> int:
+        return self.start + self.duration
+
+
 def _same_source(old: CameraSource | None, new: CameraSource) -> bool:
     """只看会影响取流地址的字段；改个显示名不该重启 go2rtc。"""
     return (
@@ -489,7 +504,75 @@ class Go2rtcRuntime:
             resp.read()
             return int(resp.status)
 
-    def set_source(self, src: CameraSource) -> str:
+    def _call(self, method: str, path: str, **params: str) -> dict[str, Any]:
+        """打一次任意 API，返回解析后的 JSON。读索引要几秒，超时给宽一点。"""
+        query = urllib.parse.urlencode(params)
+        url = f"http://127.0.0.1:{self.api_port}/{path.lstrip('/')}"
+        if query:
+            url += "?" + query
+        req = urllib.request.Request(url, method=method)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read()
+        return json.loads(raw or b"{}")
+
+    def records(self, did: str) -> list[RecordSegment]:
+        """读一次这台设备的存储卡录像索引（正序）。
+
+        一次就把整张卡读完：实测 8531 段 / 516 KB / 覆盖 5.9 天、0.75 秒，所以
+        回放窗口打开时取一次即可，不用按天分页。空列表 = 卡里没有录像或卡不可读。
+        """
+        name = self.stream_name(did)
+        try:
+            body = self._call("GET", "api/xiaomi/records", name=name, channel="0", bytes="24")
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise CameraError(f"读录像索引失败：{exc}", "go2rtc") from exc
+        if not body.get("ok"):
+            raise CameraError(f"读录像索引失败：{body.get('error') or '设备没有返回数据'}", "go2rtc")
+        out: list[RecordSegment] = []
+        for item in body.get("records") or []:
+            try:
+                out.append(
+                    RecordSegment(
+                        start=int(item["start"]),
+                        duration=int(item.get("duration") or 60),
+                        event=bool(item.get("event")),
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+
+    def jump_playback(self, did: str, start: int, duration: int) -> bool:
+        """在当前回放 producer 上直接换段（热跳），不重连。
+
+        返回 False 表示没有在跑的回放 producer（或接口不可用），调用方应改走
+        ``set_source(..., playback=...)`` 重新起流。实测换段 0.46–0.53 秒。
+        """
+        try:
+            body = self._call(
+                "POST",
+                "api/xiaomi/playback",
+                name=self.stream_name(did),
+                start=str(int(start)),
+                duration=str(int(duration)),
+            )
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+            return False
+        return bool(body.get("ok"))
+
+    def _playback_url(self, src: CameraSource, start: int, duration: int) -> str:
+        """同一路流的回放源：scheme 换成 ``xiaomipvr`` 并带上段起点。
+
+        流名不变 → RTSP 地址不变，所以播放器拿到的地址不用换；退出回放时把源
+        换回 ``xiaomi://`` 即可。这也意味着**回放和直播复用同一个观看位**，
+        看回放时直播必然断——这是有意为之，一台设备只有 3 个位。
+        """
+        live = self._stream_url(src)
+        pvr = "xiaomipvr://" + live[len("xiaomi://") :]
+        sep = "&" if "?" in pvr else "?"
+        return f"{pvr}{sep}start={int(start)}&duration={int(duration)}"
+
+    def set_source(self, src: CameraSource, *, playback: tuple[int, int] | None = None) -> str:
         """把一条源热更新进运行中的 go2rtc，返回 RTSP 地址。
 
         以前"改一条源"要重启整个进程（0.85 s），重启会掐断所有消费者——监控页
@@ -501,8 +584,12 @@ class Go2rtcRuntime:
         先 DELETE 再 PUT：同名 PUT 在 go2rtc 里只是换个 Stream 对象，旧生产者
         goroutine 不会停，会留着连已经废弃的端口——这正是 ``release`` 之后
         卡 60 s 的那个坑（见 ``docs/dev/camera.md``「关中继之后必须复位 go2rtc」）。
+
+        ``playback=(start, duration)`` 时把这一路换成回放源：流名不变、观看位不变，
+        只是 producer 改成从 ``start`` 那段开始推。
         """
         name = self.stream_name(src.did)
+        url = self._playback_url(src, *playback) if playback else self._stream_url(src)
         with self._api_lock:
             if name in self._live:
                 try:
@@ -512,11 +599,22 @@ class Go2rtcRuntime:
                 self._live.discard(name)
             self._sources[src.did] = src
             try:
-                self._api("PUT", name=name, src=self._stream_url(src))
+                self._api("PUT", name=name, src=url)
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 raise CameraError(f"登记取流源失败：{exc}", "go2rtc") from exc
             self._live.add(name)
         return self.url(src.did)
+
+    def set_live(self, did: str) -> None:
+        """把这一路从回放换回直播（还是同一个观看位）。
+
+        比给设备补一条 ``0x102`` 干净：换源会让旧 producer 停掉，新 producer 按
+        正常直播流程重新 dial + StartMedia。
+        """
+        src = self._sources.get(did)
+        if src is None:
+            raise CameraError("这台摄像头还没有登记到取流服务", "unknown_device")
+        self.set_source(src)
 
     def drop_source(self, did: str) -> None:
         """删掉一条流（只影响这一路）：生产者跟着停，不会留着连已关掉的端口。
@@ -773,6 +871,8 @@ class CameraService:
         self._lock = threading.RLock()
         #: 这个 go2rtc 构建带不带云台接口；None = 还没问过
         self._ptz_ok: bool | None = None
+        #: 带不带存储卡回放接口（四补丁构建才有）；None = 还没问过
+        self._playback_ok: bool | None = None
 
     @property
     def available(self) -> bool:
@@ -800,19 +900,30 @@ class CameraService:
         *,
         remote: bool = False,
         guard: Any = None,
+        playback: tuple[int, int] | None = None,
     ) -> str:
         """加锁的公开入口；``guard`` 在真正动 relay / go2rtc 前再确认一次是否还需取流。
 
         卡片墙的取址在工作线程里跑，用户可能刚点播放就进了详情页。``guard``
         在拿到锁之后才调用，所以"墙面的旧任务"不会在详情页已经接管 relay 之后
         再改一次 go2rtc 的源。
+
+        ``playback=(段起点, 段时长)`` 让这一路直接以回放模式起流：流名和 RTSP 地址
+        都不变，观看位也还是那一个（看回放时直播必然断）。
         """
         with self._lock:
             if guard is not None and not guard():
                 raise CameraError("取流已取消", "cancelled")
-            return self._open(client, node, remote=remote)
+            return self._open(client, node, remote=remote, playback=playback)
 
-    def _open(self, client: Any, node: Any, *, remote: bool = False) -> str:
+    def _open(
+        self,
+        client: Any,
+        node: Any,
+        *,
+        remote: bool = False,
+        playback: tuple[int, int] | None = None,
+    ) -> str:
         """确保 go2rtc 已带这台摄像头启动，返回本机 rtsp 地址。
 
         ``remote=True`` 时先建立（或复用）relay 会话，把 go2rtc 的源指向本机代理；
@@ -889,12 +1000,16 @@ class CameraService:
             # 配置里那条源不一定还在这个进程里：``release`` 关中继时会把它 DELETE
             # 掉（生产者要跟着停，否则会留着连已关掉的端口）。所以两个条件都要满足
             # 才算"能直接复用"。
-            if _same_source(current, src) and self._runtime.has_stream(did):
+            if _same_source(current, src) and self._runtime.has_stream(did) and playback is None:
                 timing.mark("go2rtc 复用现有流")
                 return self._runtime.url(did)
             # 单流级增删，不重启进程：监控页多路同屏时，开一路不能把别的路踢黑。
-            timing.mark("go2rtc 热加取流源" if current is None else "go2rtc 热更取流源")
-            self._runtime.set_source(src)
+            timing.mark(
+                "go2rtc 热加取流源"
+                if current is None
+                else ("go2rtc 切回放源" if playback else "go2rtc 热更取流源")
+            )
+            self._runtime.set_source(src, playback=playback)
         url = self._runtime.url(src.did)
         timing.mark("RTSP 地址下发", url)
         return url
@@ -1120,6 +1235,33 @@ class CameraService:
         self._ptz_ok = bool(reply.get("ok"))
         return self._ptz_ok
 
+    def playback_supported(self) -> bool:
+        """这个 go2rtc 构建带不带存储卡回放接口。
+
+        只有四补丁的自建构建有（``go2rtc-playback.patch``）。官方构建没有这条
+        路由（404），界面据此给出明确提示，而不是让用户点到一半才发现。
+        跟云台一样按构建缓存一次，但连不上不缓存。
+        """
+        if self._playback_ok is not None:
+            return self._playback_ok
+        rt = self._runtime
+        if rt is None or not rt.running or not rt.api_port:
+            return False
+        # 故意用一个不存在的流名：带这条路由时会回 200 + {"ok":false}，
+        # 官方构建回 404。这样不会顺便去碰任何真实设备。
+        url = f"http://127.0.0.1:{rt.api_port}/api/xiaomi/records?name=__probe__"
+        try:
+            with urllib.request.urlopen(url, timeout=1.2) as resp:
+                resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                self._playback_ok = False
+            return False
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            return False
+        self._playback_ok = True
+        return True
+
     def ptz(self, did: str, op: int) -> bool:
         """发一条云台指令（1 左 / 2 右 / 3 上 / 4 下 / 5 校准），返回是否受理。
 
@@ -1148,6 +1290,42 @@ class CameraService:
             return False
         timing.mark("云台指令", f"op={op}")
         return True
+
+    # -- 存储卡回放 ------------------------------------------------------
+    def records(self, did: str) -> list[RecordSegment]:
+        """读这台设备的存储卡录像索引（一次读全，实测 0.75 秒 / 覆盖 5.9 天）。
+
+        只读索引、不取流：go2rtc 那边建一条短连接读完就关，占用观看位一两秒。
+        """
+        rt = self._runtime
+        if rt is None or not rt.running:
+            raise CameraError("取流服务没有在运行", "not_running")
+        if not did:
+            raise CameraError("缺少设备 did", "unknown_device")
+        with self._lock:
+            return rt.records(did)
+
+    def jump_playback(self, did: str, start: int, duration: int) -> bool:
+        """在当前回放流上直接换段（热跳，实测 0.46–0.53 秒）。
+
+        返回 False 表示现在没有在跑的回放 producer（还没起流 / 刚换回直播），
+        调用方改走 ``open(..., playback=...)`` 重新起一段。
+        """
+        rt = self._runtime
+        if rt is None or not rt.running or not did:
+            return False
+        return rt.jump_playback(did, start, duration)
+
+    def set_live(self, did: str) -> None:
+        """把这一路从回放换回直播（还是同一个观看位、同一个流名）。"""
+        with self._lock:
+            rt = self._runtime
+            if rt is None or not rt.running:
+                return
+            try:
+                rt.set_live(did)
+            except CameraError as exc:
+                timing.mark("切回直播失败", str(exc))
 
 
 _SERVICE: CameraService | None = None

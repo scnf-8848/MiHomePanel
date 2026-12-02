@@ -767,8 +767,10 @@ class MainWindow(QMainWindow):
         """最小化/退出：连独立窗口一起收掉，确保没有会话还占着观看位。"""
         from .camera_popout import close_all_popouts
         from .camera_view import playbacks
+        from .playback_window import close_all_playbacks
 
         close_all_popouts()
+        close_all_playbacks()
         self.wall.stop_playback(reason)
         playbacks().release(None, reason)
 

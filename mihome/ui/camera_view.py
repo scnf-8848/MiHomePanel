@@ -358,6 +358,9 @@ class CameraView(QWidget):
     #: 播放中**每隔几秒**给一张当前画面（QImage），给监控页做左侧缩略图。
     #: 不每帧发：接收方要降采样 + 落盘，每帧一次等于给解码器外加 30 次/秒的 JPEG。
     snapshot = Signal(QImage)
+    #: 播放源自己结束了（回放播到段尾，设备按 `autoswitchtolive=0` 停推）。
+    #: 直播不会走到这里——设备断流是错误/超时，不是 EndOfMedia。
+    finished = Signal()
 
     #: 两张缩略图之间至少隔多久（秒）。2 秒足够看出是哪路画面，成本可忽略
     SNAPSHOT_INTERVAL = 2.0
@@ -1248,6 +1251,18 @@ class CameraView(QWidget):
             timing.mark("明确失败（InvalidMedia）", "等待报错后切远程")
         # 状态一变就重排按钮：喇叭的显隐看的是"在播 / 暂停 + 这台设备有没有音轨"，
         # 前者由状态决定，所以每个媒体状态都刷一次最省心。
+        if status == QMediaPlayer.EndOfMedia and not self._stopping:
+            # 回放段尾：设备按 autoswitchtolive=0 自己停推，播放器给的是"正常
+            # 结束"而不是错误。别原地冻在最后一帧（看着像卡死），换成明确结束态，
+            # 外层据此显示"本段播完"。直播不会走到这里。
+            self._clock.stop()
+            self._drop_side_audio()
+            self._hint = "本段播放结束"
+            self._sub = ""
+            self._set_state(CameraView.STOPPED)
+            self.update()
+            self.finished.emit()
+            return
         if status in (
             QMediaPlayer.LoadedMedia,
             QMediaPlayer.InvalidMedia,

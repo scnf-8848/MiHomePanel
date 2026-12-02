@@ -102,12 +102,13 @@ RTSP，加载态只写一句「加载中…」加一条流动的细条——**�
 .venv\Scripts\python.exe scripts\build_go2rtc.py
 ```
 
-这一版同时带**云台接口**（见下一节「云台」）和**换票缓存**（见下下节）。三个补丁互相
-独立：官方构建三个都没有，只打第一个就只有"不等 GOP"这一项。
+这一版同时带**云台接口**（见下一节「云台」）、**换票缓存**（见下下节）和**存储卡回放**
+（见「存储卡回放」一节）。四个补丁互相独立：官方构建四个都没有，只打第一个就只有
+"不等 GOP"这一项。
 
-- 取上游快照 `990f4de`（验证过的那个）→ `git apply` 三个补丁
+- 取上游快照 `990f4de`（验证过的那个）→ `git apply` 四个补丁
   （`go2rtc-keyframe.patch` 开播、`go2rtc-ptz.patch` 云台、
-  `go2rtc-vendor-cache.patch` 换票缓存）
+  `go2rtc-vendor-cache.patch` 换票缓存、`go2rtc-playback.patch` 回放 + 热跳）
   → 用 Go 1.27.3 编译（本机没有 Go 会自动下便携版到 `<data>/go/`，76 MB，只下一次）
   → 装到 `<data>/go2rtc/go2rtc.exe`
 - `git` 先找 PATH；找不到再自动用 GitHub Desktop 自带的
@@ -608,6 +609,47 @@ RTSP 会话**：
 
 不做音量滑杆、不做对讲（go2rtc 有 `backchannel.go`，是另一件事：要麦克风权限与回声
 消除）。
+
+### 存储卡回放（2026-12-02）
+
+回放走的是**同一条 MISS 会话**，不是另一套 replay 连接：控制通道 1 读 RDT 索引、
+`0x10d` 起一段、媒体包继续走通道 2。设备给的索引本来就是「起点 + 时长」的段列表
+（实测 8531 段 / 覆盖 5.9 天，60 s 为主、首尾相接、带事件位）。
+
+**程序侧三块**
+
+| 位置 | 做什么 |
+|---|---|
+| `Go2rtcRuntime.set_source(src, playback=)` / `set_live()` | 同一路源在 `xiaomi://` 与 `xiaomipvr://` 之间换，**流名不变 → RTSP 地址不变 → 观看位不变** |
+| `Go2rtcRuntime.records(did)` | 一次读全索引（0.75 s / 516 KB），回放窗口打开时取一次，不分页 |
+| `Go2rtcRuntime.jump_playback(did, start, dur)` | 已经是回放流时换段，不重连（实测 456/525/491 ms） |
+
+**为什么复用观看位**：一台设备只有 3 个位，回放和直播各占一个不划算。用户明确定过
+「看录像时把直播断了」——`set_source` 的 DELETE + PUT 天然就是这个语义。UI 上打开回放
+窗口会让正在看的实时画面断掉，这是**预期行为**，不是 bug。
+
+**热跳的三个必要条件**（缺一个都会让"以为在放回放、其实画面没动"）
+
+1. `Producer.Jump()` 非阻塞投递，`Start()` 循环里发 `0x10d` 后置 `awaitIDR`，**丢弃
+   非 IDR 帧**——设备收到新命令后还会先补 1–6 个上一段的 P 帧，不挡会闪回旧画面。
+2. `DropMedia()` 清掉通道里在途的旧包（缓冲可能压着几帧）。
+3. **时间戳与序号要平移**：设备在换段首帧给 `Timestamp=0 / Sequence=0`。原样转发时
+   RTSP 客户端报 `RTP: PT=61: bad cseq 0000`，实测帧率掉到 7.5 fps。做法是平时完全
+   沿用设备值（offset=0，与上游逐字节一致），只在换段第一帧算
+   `offset = 上一帧输出 + 3000 − 新段设备值`；音频序号用同一个 offset。
+
+**只许点索引里真实存在的段**：给一个不存在的起点，设备不回数据，`SetDeadline` 打在
+底层 `net.Conn` 上，cs2 的 worker 一超时就退出，整条连接废掉（之后写命令全失败）。
+所以列表是数据驱动的，不提供自由输入时间。
+
+**窗口**：`ui/playback_window.py`，左侧「天 → 小时 → 分钟段」三级懒加载（8531 段不能
+一次全建），右侧 `CameraView` 走 `set_stage_mode(True)` 撑满。播到段尾设备按
+`autoswitchtolive=0` 自己停，`CameraView` 新增的 `finished` 信号据此显示"已播完"，
+**不自动播下一段**——主场景是按小时跳着找事件，不是连续看。
+
+**验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 热跳降级）、
+`scripts/verify_playback_window.py`（三级懒加载 / 点段走 open / 在播走热跳 / 关窗换回直播）。
+真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
 
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
 

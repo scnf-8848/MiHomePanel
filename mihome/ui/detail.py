@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -52,6 +53,8 @@ from .chrome import (
     surface_border,
 )
 from .combo import Combo
+from .confirm import notice
+from .playback_window import PlaybackWindow
 from .ptz_pad import PtzPad
 from .widgets import (
     ElidedLabel,
@@ -573,6 +576,23 @@ class DetailDialog(QDialog):
         # 断流时问一句 go2rtc 日志：观看位被占满和设备掉线在画面上长得一样，
         # 但用户能做的事完全不同（关掉别的查看端 vs 等等）
         self._camera.set_hint_provider(camera_service().stream_hint)
+        # 存储卡回放入口：独立窗口，复用同一个观看位（看回放时实时画面会让位）。
+        # 放在画面**上方**右对齐：「画面 → 云台盘 → 卡片下沿」那两段 14px 间距
+        # 不能动（verify_camera_ptz_ui 会核对），插在中间会把圆盘顶偏。
+        self._playback_btn = QPushButton("录像回放", self)
+        self._playback_btn.setCursor(Qt.PointingHandCursor)
+        self._playback_btn.setStyleSheet(
+            f"QPushButton{{background:{self._p.card_hover};color:{self._p.text};"
+            f"border:1px solid {self._p.border};border-radius:8px;"
+            f"padding:5px 14px;font-size:12px;}}"
+            f"QPushButton:hover{{border-color:{self._p.accent};color:{self._p.accent};}}"
+        )
+        self._playback_btn.clicked.connect(self._open_playback)
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self._playback_btn)
+        lay.addLayout(btn_row)
         # 状态提示都画在画面里（加载 / 错误），外面再加一行说明只会重复，
         # 而且显隐切换会让下面整块内容上下跳
         lay.addWidget(self._camera)
@@ -610,6 +630,40 @@ class DetailDialog(QDialog):
                 "preference": str(self.store.camera_network or ""),
             },
         )
+
+    def _open_playback(self) -> None:
+        """打开存储卡回放窗口。
+
+        回放和实时画面**共用一个观看位**：窗口一开就把这一路换成回放源，正在看
+        的实时画面会断——这是有意的（一台设备只有 3 个位，不为同时看两路各占一个）。
+        关窗时换回实时源。
+        """
+        win = getattr(self, "_playback_win", None)
+        if win is not None and win.isVisible():
+            win.raise_()
+            win.activateWindow()
+            return
+        if not camera_service().playback_supported():
+            notice(
+                self,
+                "录像回放不可用",
+                "当前取流组件（go2rtc）不带存储卡回放接口。\n"
+                "只有带回放补丁的自建构建才有；官方构建或旧版本需要重新安装组件。",
+                self._p,
+            )
+            return
+        win = PlaybackWindow(
+            self.store.client,
+            self.state.node,
+            self._p,
+            accent=self._accent,
+            parent=self,
+        )
+        win.closed.connect(lambda: setattr(self, "_playback_win", None))
+        self._playback_win = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def _auto_start_camera(self) -> None:
         """打开详情页就自动起流：后台建会话 + 接画面，不用用户点播放。

@@ -1,0 +1,743 @@
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 4449a0d..23ed1e8 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -8,6 +8,7 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"os"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -18,6 +19,7 @@ import (
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
+ 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/miss"
+ 	"github.com/rs/zerolog"
+ )
+ 
+@@ -65,7 +67,205 @@ func Init() {
+ 	// 这段时间就白等了。这里只发一个 HTTPS 请求，设备侧零感知。
+ 	time.AfterFunc(500*time.Millisecond, warmAllTickets)
+ 
++	// xiaomipvr：回放专用。上游 xiaomi 分支会用换票结果覆盖 rawURL，而票里
++	// 没有 start/duration，光走 xiaomi:// 参数会丢——这正是第一次试出来
++	// 「以为在放回放、其实在放直播」的原因。这里自己换票，再把参数补回去。
++	streams.HandleFunc("xiaomipvr", func(rawURL string) (core.Producer, error) {
++		u, err := url.Parse(rawURL)
++		if err != nil {
++			return nil, err
++		}
++		query := u.Query()
++		start := query.Get("start")
++		if start == "" {
++			return nil, errors.New("xiaomipvr: start is required")
++		}
++
++		var resolved string
++		cached := false
++		if u.User != nil {
++			if raw, ok := cachedCameraURL(u); ok {
++				resolved, cached = raw, true
++			} else if resolved, err = getCameraURL(u); err != nil {
++				return nil, err
++			} else {
++				storeCameraURL(u, resolved)
++			}
++		} else {
++			resolved = rawURL
++		}
++
++		sep := "?"
++		if strings.Contains(resolved, "?") {
++			sep = "&"
++		}
++		extra := sep + "start=" + start + "&duration=" + query.Get("duration")
++		if hot := query.Get("hot"); hot != "" {
++			extra += "&hot=" + hot
++		}
++		// 参数要插在 fragment 之前，否则 Query() 读不到。
++		if i := strings.IndexByte(resolved, '#'); i >= 0 {
++			resolved = resolved[:i] + extra + resolved[i:]
++		} else {
++			resolved += extra
++		}
++
++		log.Debug().Msgf("xiaomi: dial pvr start=%s", start)
++
++		prod, err := miss.Dial(resolved)
++		if err != nil && cached {
++			dropCameraURL(u)
++		}
++		return prod, err
++	})
++
+ 	api.HandleFunc("api/xiaomi", apiXiaomi)
++	api.HandleFunc("api/xiaomi/records", apiRecords)
++	api.HandleFunc("api/xiaomi/playback", apiPlayback)
++}
++
++// apiRecords 读一次存储卡录像索引：GET /api/xiaomi/records?name=cam_<did>&channel=0&bytes=24
++//
++// 只做"取索引"这一件事：复用换票缓存拿到带 vendor / 密钥的地址，自己建一条
++// MISS 连接发 RDT 索引请求，读完就关；不启动回放，也不推流。
++func apiRecords(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++	name := query.Get("name")
++
++	stream := streams.Get(name)
++	if stream == nil {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": "unknown stream: " + name})
++		return
++	}
++
++	var raw string
++	for _, src := range stream.Sources() {
++		if strings.HasPrefix(src, "xiaomi://") {
++			raw = src
++			break
++		}
++	}
++	if raw == "" {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": "stream has no xiaomi source"})
++		return
++	}
++
++	u, err := url.Parse(raw)
++	if err != nil {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": err.Error()})
++		return
++	}
++
++	resolved, ok := cachedCameraURL(u)
++	if !ok {
++		if resolved, err = getCameraURL(u); err != nil {
++			api.ResponseJSON(w, map[string]any{"ok": false, "error": err.Error()})
++			return
++		}
++	}
++
++	channel, _ := strconv.Atoi(query.Get("channel"))
++	indexBytes, _ := strconv.Atoi(query.Get("bytes"))
++	if indexBytes == 0 {
++		indexBytes = 24
++	}
++
++	client, err := miss.NewClient(resolved)
++	if err != nil {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": err.Error()})
++		return
++	}
++	defer client.Close()
++
++	records, data, err := client.Records(channel, indexBytes)
++	if err != nil {
++		api.ResponseJSON(w, map[string]any{
++			"ok": false, "error": err.Error(), "rawLen": len(data),
++			"head": hex.EncodeToString(headBytes(data, 48)),
++		})
++		return
++	}
++
++	api.ResponseJSON(w, map[string]any{
++		"ok":      true,
++		"count":   len(records),
++		"rawLen":  len(data),
++		"head":    hex.EncodeToString(headBytes(data, 48)),
++		"records": records,
++	})
++}
++
++func headBytes(b []byte, n int) []byte {
++	if len(b) < n {
++		return b
++	}
++	return b[:n]
++}
++
++
++// apiPlayback 让正在播的那条回放 producer 换一段（热跳，不重连、不掉消费者）。
++// 只对已经在跑的回放 producer 有效；没有 producer 时由调用方先换源再连。
++func apiPlayback(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++	name := query.Get("name")
++	start, err := strconv.ParseInt(query.Get("start"), 10, 64)
++	if err != nil || start <= 0 {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": "start is required"})
++		return
++	}
++	dur, _ := strconv.ParseInt(query.Get("duration"), 10, 64)
++	if dur <= 0 {
++		dur = 60
++	}
++
++	stream := streams.Get(name)
++	if stream == nil {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": "unknown stream: " + name})
++		return
++	}
++	prod, ok := stream.ActiveProducer().(*miss.Producer)
++	if !ok || prod == nil {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": "stream has no playback producer"})
++		return
++	}
++	t0 := time.Now().UnixMilli()
++	if err = prod.Jump(start, dur); err != nil {
++		api.ResponseJSON(w, map[string]any{"ok": false, "error": err.Error()})
++		return
++	}
++
++	api.ResponseJSON(w, map[string]any{"ok": true, "start": start, "at": t0})
++}
++
++
++
++
++func errString(err error) string {
++	if err == nil {
++		return ""
++	}
++	return err.Error()
++}
++
++// scanNALTypes 扫 Annex B start code，返回按出现顺序的 NAL 类型。
++func scanNALTypes(b []byte, hevc bool) []uint32 {
++	var out []uint32
++	for i := 0; i+3 < len(b); i++ {
++		var hdr byte
++		if b[i] == 0 && b[i+1] == 0 && b[i+2] == 1 {
++			hdr = b[i+3]
++		} else if i+4 < len(b) && b[i] == 0 && b[i+1] == 0 && b[i+2] == 0 && b[i+3] == 1 {
++			hdr = b[i+4]
++		} else {
++			continue
++		}
++		if hevc {
++			out = append(out, uint32(hdr>>1&0x3F))
++		} else {
++			out = append(out, uint32(hdr&0x1F))
++		}
++	}
++	return out
+ }
+ 
+ var log zerolog.Logger
+diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
+index 7d4a1c4..d2b44c6 100644
+--- a/pkg/xiaomi/miss/client.go
++++ b/pkg/xiaomi/miss/client.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/url"
++	"sort"
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/tutk"
+@@ -231,6 +232,190 @@ func (c *Client) Motor(op int) error {
+ 	return c.WriteCommand(data)
+ }
+ 
++// Record 是一条存储卡录像段。设备索引里本来就是"起点 + 时长"，不是逐分钟生成的
++// 中间文件——App 里显示成 18:00–18:01 这类格子，只是因为多数机器按 60 秒切段。
++type Record struct {
++	Start    int64 `json:"start"`
++	Duration int   `json:"duration"`
++	Event    bool  `json:"event"`
++	Channel  int   `json:"channel"`
++}
++
++// rawConn 是能走 RDT 控制通道的连接（目前只有 CS2 实现了）。
++type rawConn interface {
++	ReadRawChannel(ch byte, timeout time.Duration) ([]byte, bool)
++	WriteRawChannel(ch byte, data []byte) error
++}
++
++// Records 读一次存储卡录像索引：只读，不启动回放、不推流。
++// channel / indexBytes 来自机型档案，069a01 是 0 / 24（declared 固定 0）。
++func (c *Client) Records(channel, indexBytes int) ([]Record, []byte, error) {
++	conn, ok := c.Conn.(rawConn)
++	if !ok {
++		return nil, nil, errors.New("miss: connection has no RDT channel")
++	}
++	if indexBytes != 8 && indexBytes != 24 && indexBytes != 32 {
++		return nil, nil, fmt.Errorf("miss: bad indexBytes %d", indexBytes)
++	}
++
++	// 明文：cmd(4) + declared(4) + payload(indexBytes-8)，payload 的 8..12 放 channel。
++	plain := make([]byte, indexBytes)
++	binary.LittleEndian.PutUint32(plain[0:], 6)
++	if len(plain) >= 20 {
++		binary.LittleEndian.PutUint32(plain[16:], uint32(channel))
++	}
++
++	packet, err := crypto.Encode(plain, c.key)
++	if err != nil {
++		return nil, nil, err
++	}
++	if err = conn.WriteRawChannel(1, packet); err != nil {
++		return nil, nil, err
++	}
++
++	var data []byte
++	want := -1
++	deadline := time.Now().Add(20 * time.Second)
++
++	for {
++		left := time.Until(deadline)
++		if left <= 0 {
++			return nil, data, errors.New("miss: records timeout")
++		}
++		payload, ok := conn.ReadRawChannel(1, left)
++		if !ok {
++			return nil, data, errors.New("miss: records read failed")
++		}
++		dec, err := crypto.Decode(payload, c.key)
++		if err != nil {
++			return nil, data, err
++		}
++		if want < 0 {
++			if len(dec) < 8 {
++				return nil, data, errors.New("miss: rdt frame too short")
++			}
++			want = int(binary.LittleEndian.Uint32(dec[4:8])) + 4
++			dec = dec[8:]
++		}
++		data = append(data, dec...)
++		if len(data) >= want {
++			break
++		}
++	}
++
++	return parseRecords(data, channel), data, nil
++}
++
++// DropMedia 丢弃媒体通道里当前排队的原始包，返回丢掉的个数。
++//
++// 跨段切换时用：设备被新的 0x10D 打断后，通道里可能还压着上一段的在途包，
++// 不清掉会串到新段的第一帧上（画面看着「跳一下又回来」）。直连（cs2.Conn）
++// 才做得到，别的传输层直接返回 0。
++func (c *Client) DropMedia() int {
++	conn, ok := c.Conn.(*cs2.Conn)
++	if !ok {
++		return 0
++	}
++	n := 0
++	for n < 20000 {
++		if _, ok := conn.ReadRawChannel(2, 0); !ok {
++			break
++		}
++		n++
++	}
++	return n
++}
++
++// Playback 起一段存储卡回放（cmdPlaybackReq 0x10D）。end = start + 段时长，
++// offset 是段内偏移（秒），speed 只认 1 / 4。live=true 表示切回直播：
++// 此时 start/end/offset 全传 0、autoswitchtolive=1。
++//
++// 明文是大端 cmd(4) + JSON，跟 StartMedia 一样走 Client.WriteCommand（会自动加密
++// 并套上 cmdEncoded）。
++func (c *Client) Playback(start, end int64, offset, speed, session int, live bool) error {
++	data := binary.BigEndian.AppendUint32(nil, cmdPlaybackReq)
++	data = fmt.Appendf(data, `{"sessionid":%d,"starttime":%d,"endtime":%d,"offset":%d,"speed":%d,"avchannelmerge":1,"autoswitchtolive":%d}`,
++		session, start, end, offset, speed, boolInt(live))
++	return c.WriteCommand(data)
++}
++
++func boolInt(v bool) int {
++	if v {
++		return 1
++	}
++	return 0
++}
++
++// WaitReply 等一条命令回复（通道 0）。设备可能回 cmdEncoded 包（需要解密后再读
++// 大端命令号），也可能直接回 cmd + JSON，两种都兼容。
++func (c *Client) WaitReply(timeout time.Duration) (uint32, []byte, error) {
++	type reply struct {
++		cmd  uint32
++		data []byte
++		err  error
++	}
++	ch := make(chan reply, 1)
++	go func() {
++		cmd, data, err := c.Conn.ReadCommand()
++		ch <- reply{cmd, data, err}
++	}()
++
++	select {
++	case r := <-ch:
++		if r.err != nil {
++			return 0, nil, r.err
++		}
++		// 先按"已解密的命令包"试：大端 cmd + JSON
++		if dec, err := crypto.Decode(r.data, c.key); err == nil && len(dec) >= 4 {
++			return binary.BigEndian.Uint32(dec), dec[4:], nil
++		}
++		if len(r.data) >= 4 {
++			return binary.BigEndian.Uint32(r.data), r.data[4:], nil
++		}
++		return r.cmd, r.data, nil
++	case <-time.After(timeout):
++		return 0, nil, errors.New("miss: reply timeout")
++	}
++}
++
++// parseRecords 按标准档 8 字节/条解析：start(u32) + duration/motion/saved/deleting。
++// 前 4 字节是状态字（0 = 可读）；设备回包尾部还可能带 4 字节状态，一起兼容掉。
++func parseRecords(data []byte, channel int) []Record {
++	body := data
++	if len(body) >= 4 && binary.LittleEndian.Uint32(body) != 0 {
++		return nil // 存储卡不可读
++	}
++	if len(body) >= 4 {
++		body = body[4:]
++	}
++	if len(body) >= 4 && len(body)%8 == 4 {
++		body = body[:len(body)-4] // 尾部状态字
++	}
++	if len(body) == 0 || len(body)%8 != 0 || len(body) > 16*1024*1024 {
++		return nil
++	}
++
++	out := make([]Record, 0, len(body)/8)
++	for i := 0; i+8 <= len(body); i += 8 {
++		start := int64(binary.LittleEndian.Uint32(body[i:]))
++		dur := int(body[i+4])
++		if dur == 0 {
++			dur = 60
++		}
++		if start < 1577836800 || start > 2524608000 || body[i+7] != 0 {
++			continue
++		}
++		out = append(out, Record{
++			Start:    start,
++			Duration: dur,
++			Event:    body[i+5] == 1,
++			Channel:  channel,
++		})
++	}
++	sort.Slice(out, func(a, b int) bool { return out[a].Start < out[b].Start })
++	return out
++}
++
+ // SpeakerCodec if the camera model has a non-standard two-way codec.
+ func (c *Client) SpeakerCodec() uint32 {
+ 	switch c.model {
+diff --git a/pkg/xiaomi/miss/cs2/conn.go b/pkg/xiaomi/miss/cs2/conn.go
+index 2c1b395..a8a2f52 100644
+--- a/pkg/xiaomi/miss/cs2/conn.go
++++ b/pkg/xiaomi/miss/cs2/conn.go
+@@ -24,7 +24,10 @@ func Dial(host, transport string) (*Conn, error) {
+ 		Conn:  conn,
+ 		isTCP: isTCP,
+ 		channels: [4]*dataChannel{
+-			newDataChannel(0, 10), nil, newDataChannel(250, 100), nil,
++			// 通道 1 用于 RDT 控制帧（存储卡录像索引）。上游只开了 0（命令）和
++			// 2（媒体）、3（回写），通道 1 是 nil，收到这个通道的包会在 worker 里
++			// 解引用空指针；要查索引必须先把它开出来。
++			newDataChannel(0, 10), newDataChannel(0, 500), newDataChannel(4096, 8192), nil,
+ 		},
+ 	}
+ 	go c.worker()
+@@ -37,6 +40,7 @@ type Conn struct {
+ 
+ 	err    error
+ 	seqCh0 uint16
++	seqCh1 uint16
+ 	seqCh3 uint16
+ 
+ 	channels [4]*dataChannel
+@@ -109,6 +113,7 @@ func handshake(host, transport string) (net.Conn, error) {
+ func (c *Conn) worker() {
+ 	defer func() {
+ 		c.channels[0].Close()
++		c.channels[1].Close()
+ 		c.channels[2].Close()
+ 	}()
+ 
+@@ -271,6 +276,49 @@ func (c *Conn) WritePacket(hdr, payload []byte) error {
+ 	return err
+ }
+ 
++// ReadRawChannel 取通道 ch 上的一条原始负载（通道 1 的 RDT 帧不解 CS2 命令头）。
++// 超时或通道关闭都返回 false——调用方只需要知道"没拿到"。
++func (c *Conn) ReadRawChannel(ch byte, timeout time.Duration) ([]byte, bool) {
++	if int(ch) >= len(c.channels) || c.channels[ch] == nil {
++		return nil, false
++	}
++	select {
++	case data, ok := <-c.channels[ch].popBuf:
++		return data, ok
++	case <-time.After(timeout):
++		return nil, false
++	}
++}
++
++// WriteRawChannel 把一段原始负载发到通道 ch，不加命令头（RDT 索引请求用通道 1）。
++func (c *Conn) WriteRawChannel(ch byte, data []byte) error {
++	c.cmdMu.Lock()
++	defer c.cmdMu.Unlock()
++
++	req := marshalRaw(ch, c.seqCh1, data)
++	c.seqCh1++
++	_, err := c.Conn.Write(req)
++	return err
++}
++
++// marshalRaw 与 marshalCmd 同构，只是负载里不再插 4 字节命令。
++func marshalRaw(channel byte, seq uint16, data []byte) []byte {
++	req := make([]byte, 12+len(data))
++
++	req[0] = magic
++	req[1] = msgDrw
++	binary.BigEndian.PutUint16(req[2:], uint16(8+len(data)))
++
++	req[4] = magicDrw
++	req[5] = channel
++	binary.BigEndian.PutUint16(req[6:], seq)
++
++	binary.BigEndian.PutUint32(req[8:], uint32(len(data)))
++	copy(req[12:], data)
++
++	return req
++}
++
+ func marshalCmd(channel byte, seq uint16, cmd uint32, payload []byte) []byte {
+ 	size := len(payload)
+ 	req := make([]byte, 4+4+4+4+size)
+diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
+index 717d8a5..d18a093 100644
+--- a/pkg/xiaomi/miss/producer.go
++++ b/pkg/xiaomi/miss/producer.go
+@@ -3,6 +3,7 @@ package miss
+ import (
+ 	"fmt"
+ 	"net/url"
++	"strconv"
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+@@ -10,11 +11,22 @@ import (
+ 	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
+ 	"github.com/AlexxIT/go2rtc/pkg/h265"
+ 	"github.com/pion/rtp"
++	"github.com/rs/zerolog/log"
+ )
+ 
+ type Producer struct {
+ 	core.Connection
+ 	client *Client
++
++	// 热跳（回放换段）：只发一条 0x10D，不断连接、不重新 probe、消费者不掉线。
++	// 深 1 足够——跳段是用户点击触发的低频操作，挤在一起说明点太快，丢后来的。
++	jump chan jumpReq
++	seq  uint16
++	sess int
++}
++
++type jumpReq struct {
++	start, dur int64
+ }
+ 
+ func Dial(rawURL string) (core.Producer, error) {
+@@ -28,6 +40,40 @@ func Dial(rawURL string) (core.Producer, error) {
+ 
+ 	channel, subtype, audio := query.Get("channel"), query.Get("subtype"), query.Get("audio")
+ 
++	// 回放模式：&start=<unix 秒>&duration=<秒>。起 0x10d 之后直接读流，
++	// 不能走下面「StopMedia + 重起 StartMedia」那条路——那会把回放停掉。
++	// probe 在这里同样可用：回放流从段起点开始，第一包就带 VPS/SPS/PPS。
++	if startStr := query.Get("start"); startStr != "" {
++		start, _ := strconv.ParseInt(startStr, 10, 64)
++		dur, _ := strconv.ParseInt(query.Get("duration"), 10, 64)
++		if dur <= 0 {
++			dur = 60
++		}
++		if err = client.Playback(start, start+dur, 0, 1, 1, false); err != nil {
++			_ = client.Close()
++			return nil, err
++		}
++		medias, err := probe(client, audio != "0")
++		if err != nil {
++			_ = client.Close()
++			return nil, err
++		}
++
++		// 直播可以 StopMedia/StartMedia 重起一轮来躲开"probe 把第一个 IDR
++		// 读走了"的问题，回放没这条命令。但重发一次同样的 0x10d 会让设备
++		// 从段头重新推一遍，新的一轮同样从 IDR 开始——效果等价，代价是
++		// 多一次 0.3 s 左右的往返。
++		time.Sleep(100 * time.Millisecond)
++		if err = client.Playback(start, start+dur, 0, 1, 1, false); err != nil {
++			_ = client.Close()
++			return nil, err
++		}
++
++		prod := newProducer(client, medias)
++		prod.sess = 1
++		return prod, nil
++	}
++
+ 	err = client.StartMedia(channel, subtype, audio)
+ 	if err != nil {
+ 		_ = client.Close()
+@@ -50,6 +96,10 @@ func Dial(rawURL string) (core.Producer, error) {
+ 		return nil, err
+ 	}
+ 
++	return newProducer(client, medias), nil
++}
++
++func newProducer(client *Client, medias []*core.Media) *Producer {
+ 	return &Producer{
+ 		Connection: core.Connection{
+ 			ID:         core.NewID(),
+@@ -61,7 +111,8 @@ func Dial(rawURL string) (core.Producer, error) {
+ 			Transport:  client,
+ 		},
+ 		client: client,
+-	}, nil
++		jump:   make(chan jumpReq, 1),
++	}
+ }
+ 
+ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -141,8 +192,33 @@ const timestamp40ms = 48000 * 0.040
+ 
+ func (p *Producer) Start() error {
+ 	var audioTS uint32
++	var (
++		outTS     uint32
++		outSeq    uint16
++		tsOffset  uint32
++		seqOffset uint16
++		awaitIDR  bool // 换段后：丢弃旧段残留的 P 帧，直到新段的 IDR
++		needBase  bool // 下一帧要把新段的时间戳/序号接到上一帧后面
++	)
+ 
+ 	for {
++		// 跳段请求优先处理：不重建连接、不重新 probe，只换一段起点。
++		select {
++		case req := <-p.jump:
++			p.sess++
++			if err := p.client.Playback(req.start, req.start+req.dur, 0, 1, p.sess, false); err != nil {
++				return err
++			}
++			// 设备收到新的 0x10D 后，通道里还会先到几个上一段的 P 帧。
++			// 不清掉、不挡住，画面会闪一下旧内容再跳到新段。
++			_ = p.client.DropMedia()
++			awaitIDR = true
++			needBase = true
++			log.Debug().Int64("start", req.start).Int64("dur", req.dur).
++				Msg("[xiaomi] jump")
++		default:
++		}
++
+ 		_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))
+ 		pkt, err := p.client.ReadPacket()
+ 		if err != nil {
+@@ -151,16 +227,38 @@ func (p *Producer) Start() error {
+ 
+ 		p.Recv += len(pkt.Payload)
+ 
++		isVideo := pkt.CodecID == codecH264 || pkt.CodecID == codecH265
++		if isVideo && awaitIDR {
++			if !isKeyframeAnnexB(pkt.Payload, pkt.CodecID == codecH265) {
++				continue
++			}
++			awaitIDR = false
++			log.Debug().Uint64("dev_ts", pkt.Timestamp).Msg("[xiaomi] jump first IDR")
++		}
++
+ 		// TODO: rewrite this
+ 		var name string
+ 		var pkt2 *core.Packet
++		devSeq := uint16(pkt.Sequence)
+ 
+ 		switch pkt.CodecID {
+ 		case codecH264, codecH265:
++			// 平时完全沿用设备的 RTP 时间戳与序号（offset=0，和上游一致）；
++			// 只有换段后的第一帧需要平移——新段是另一套基准，直接发出去会
++			// 让播放器看到 cseq 倒退（bad cseq）或时间轴回退，大量丢帧。
++			ts := TimeToRTP(pkt.Timestamp, 90000)
++			if needBase {
++				tsOffset = outTS + 3000 - ts
++				seqOffset = outSeq + 1 - devSeq
++				needBase = false
++			}
++			outTS = ts + tsOffset
++			outSeq = devSeq + seqOffset
++
+ 			pkt2 = &core.Packet{
+ 				Header: rtp.Header{
+-					SequenceNumber: uint16(pkt.Sequence),
+-					Timestamp:      TimeToRTP(pkt.Timestamp, 90000),
++					SequenceNumber: outSeq,
++					Timestamp:      outTS,
+ 				},
+ 				Payload: annexb.EncodeToAVCC(pkt.Payload),
+ 			}
+@@ -175,7 +273,7 @@ func (p *Producer) Start() error {
+ 				Header: rtp.Header{
+ 					Version:        2,
+ 					Marker:         true,
+-					SequenceNumber: uint16(pkt.Sequence),
++					SequenceNumber: devSeq + seqOffset,
+ 					Timestamp:      audioTS,
+ 				},
+ 				Payload: pkt.Payload,
+@@ -187,7 +285,7 @@ func (p *Producer) Start() error {
+ 				Header: rtp.Header{
+ 					Version:        2,
+ 					Marker:         true,
+-					SequenceNumber: uint16(pkt.Sequence),
++					SequenceNumber: devSeq + seqOffset,
+ 					Timestamp:      audioTS,
+ 				},
+ 				Payload: pkt.Payload,
+@@ -205,6 +303,41 @@ func (p *Producer) Start() error {
+ 	}
+ }
+ 
++// Jump 请求换一段回放（热跳）。非阻塞：上一个跳段还没落地时再点会被丢弃，
++// 由调用方决定要不要提示（正常人手点击的间隔远大于一次换段）。
++func (p *Producer) Jump(start, dur int64) error {
++	select {
++	case p.jump <- jumpReq{start, dur}:
++		return nil
++	default:
++		return fmt.Errorf("xiaomi: jump busy")
++	}
++}
++
++// isKeyframeAnnexB 判断一段 Annex B 负载里有没有 IDR：H.264 是 NAL 5，
++// H.265 是 19（IDR_W_RADL）/ 20（IDR_N_LP）。
++func isKeyframeAnnexB(b []byte, hevc bool) bool {
++	for i := 0; i+3 < len(b); i++ {
++		var hdr byte
++		switch {
++		case b[i] == 0 && b[i+1] == 0 && b[i+2] == 1:
++			hdr = b[i+3]
++		case i+4 < len(b) && b[i] == 0 && b[i+1] == 0 && b[i+2] == 0 && b[i+3] == 1:
++			hdr = b[i+4]
++		default:
++			continue
++		}
++		if hevc {
++			if t := hdr >> 1 & 0x3F; t == 19 || t == 20 {
++				return true
++			}
++		} else if hdr&0x1F == 5 {
++			return true
++		}
++	}
++	return false
++}
++
+ func (p *Producer) Stop() error {
+ 	_ = p.client.StopMedia()
+ 	return p.Connection.Stop()

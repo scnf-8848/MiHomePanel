@@ -69,12 +69,14 @@ PATCHES = (
     ROOT / "scripts" / "patches" / "go2rtc-keyframe.patch",
     ROOT / "scripts" / "patches" / "go2rtc-ptz.patch",
     ROOT / "scripts" / "patches" / "go2rtc-vendor-cache.patch",
+    ROOT / "scripts" / "patches" / "go2rtc-playback.patch",
 )
 #: 每个补丁打完后必须能在源码里看到的关键点（防止"补丁说成功、其实没生效"）
 PATCH_MARKS = {
     "go2rtc-keyframe.patch": ("pkg/xiaomi/miss/producer.go", "StopMedia()"),
     "go2rtc-ptz.patch": ("pkg/xiaomi/miss/client.go", "func (c *Client) Motor("),
     "go2rtc-vendor-cache.patch": ("internal/xiaomi/xiaomi.go", "warmAllTickets"),
+    "go2rtc-playback.patch": ("pkg/xiaomi/miss/producer.go", "func (p *Producer) Jump("),
 }
 GO_VERSION = "1.27.3"
 UA = "MiHomePanel-builder"
