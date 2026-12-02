@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import sys
 import tempfile
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -141,7 +140,7 @@ def main() -> int:
           LAYOUT_SPECS["1+2"].row_stretch, (2, 1))
 
     print("\n2) 落盘：布局与格子")
-    check("偏好版本升到 22", PREFS_VERSION, 22)
+    check("偏好版本升到 23", PREFS_VERSION, 23)
     store = make_store(tmp)
     p = store.prefs
     check("默认单窗口", p.monitor_layout, "1x1")
@@ -159,7 +158,6 @@ def main() -> int:
     store.prefs = Prefs(tmp / "prefs3.json")
     thumbs = ThumbCache(tmp / "thumbs")
     page = MonitorPage(store, theme.LIGHT, thumbs=thumbs)
-    page.prepare_streams = lambda: 0  # type: ignore[method-assign]
     page._start = lambda cell: None  # type: ignore[method-assign]
     page.resize(920, 560)
     page.show()
@@ -348,7 +346,7 @@ def main() -> int:
     check("结果定时器在跑", page._poll.isActive(), True)
     check("这一格登记了待取址", list(page._pending), ["c2"])
     token = page._pending["c2"]
-    page._results.put(("c2", token, "", "模拟失败", False))
+    page._results.put(("c2", token, "", "模拟失败"))
     page._collect()
     check("结果取走后清掉待取址并停表",
           (dict(page._pending), page._poll.isActive()), ({}, False))
@@ -482,7 +480,6 @@ def main() -> int:
             keys={},
         )
     page2 = MonitorPage(big, theme.DARK, thumbs=ThumbCache(tmp / "th2"))
-    page2.prepare_streams = lambda: 0  # type: ignore[method-assign]
     page2._start = lambda cell: None  # type: ignore[method-assign]
     page2.resize(1100, 520)
     page2.show()
@@ -536,8 +533,6 @@ def main() -> int:
         cover.fill(QColor(color))
         th4.put(did, cover)
     page4 = MonitorPage(store4, theme.LIGHT, thumbs=th4)
-    page4.prepare_streams = lambda: 0  # type: ignore[method-assign]
-    page4.prefetch_urls = lambda: 0  # type: ignore[method-assign]
     page4.resize(920, 560)
     page4.show()
     app.processEvents()
@@ -615,59 +610,6 @@ def main() -> int:
           (cell5.poster is not None, not cell5.view._play_btn.isHidden()),  # noqa: SLF001
           (True, True))
 
-    print("\n14) 预热地址：点播放不再走一遍取址")
-    from mihome.core.camera import shared as cam_service  # noqa: PLC0415
-
-    played: list[str] = []
-    cell5.view.play = lambda url: played.append(url)  # type: ignore[method-assign]
-    page4._urls["c1"] = ("rtsp://prewarm/c1", False, cam_service().epoch)
-    page4._start(cell5)
-    check("命中预热地址：直接开播", played, ["rtsp://prewarm/c1"])
-    session = playbacks().session_of(cell5.view)
-    check("会话登记在监控页面上", session.did if session else "", "c1")
-    page4.stop_all()
-    check("停播归还观看位", playbacks().count(SURFACE_MONITOR), 0)
-    # go2rtc 重起过（epoch 变了）：旧地址可能是上一个端口，必须重取
-    called: list[str] = []
-    page4._work = lambda job: called.append(job.did)  # type: ignore[method-assign]
-    page4._urls["c1"] = ("rtsp://stale/c1", False, cam_service().epoch - 1)
-    page4._start(cell5)
-    check("epoch 变了就重取地址，不拿旧端口硬连", called, ["c1"])
-    page4.stop_all()
-
-    print("\n15) 进页面不卡 UI：prepare_streams 只是排队，不等 go2rtc")
-    import mihome.ui.monitor_page as mp  # noqa: PLC0415
-
-    slow: list[float] = []
-
-    def slow_prepare(_client, _nodes):
-        slow.append(time.perf_counter())
-        time.sleep(0.6)  # 模拟"正被复位重启占着锁"
-        slow.append(time.perf_counter())
-        return 1
-
-    fake = SimpleNamespace(prepare=slow_prepare)
-    real_service = mp.camera_service
-    mp.camera_service = lambda: fake  # type: ignore[assignment]
-    try:
-        page5 = MonitorPage(store, theme.palette_for("porcelain", "light"))
-        page5.resize(1200, 800)
-        t0 = time.perf_counter()
-        queued = page5.prepare_streams()
-        elapsed = time.perf_counter() - t0
-        check_true("立刻返回排队台数", queued >= 1, str(queued))
-        check_true("主线程不等它", elapsed < 0.1, f"{elapsed * 1000:.0f} ms")
-        deadline = time.perf_counter() + 3
-        while time.perf_counter() < deadline and len(slow) < 1:
-            app.processEvents()
-            time.sleep(0.01)
-        check_true("后台确实去登记了", len(slow) >= 1, f"调用 {len(slow)} 次")
-        page5.stop_all()
-        page5.hide()
-    finally:
-        mp.camera_service = real_service  # type: ignore[assignment]
-
-    page.stop_all()
     print()
     if FAILED:
         print(f"失败 {len(FAILED)} 项：" + "、".join(FAILED))

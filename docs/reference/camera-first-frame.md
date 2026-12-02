@@ -180,7 +180,9 @@ go2rtc 里那条源的生产者不会跟着停（`/api/streams` 里 `producers` 
 
 **② 远程路径本身就比局域网慢一倍左右**（不是 bug）：同一台 069a01、同一台机器，
 远程中继稳态 2.0–4.2 s vs 局域网 1.6–2.5 s，差值在 relay 的 P2P 建立（1.1–2.0 s）
-和它带来的首包更晚。偏好是 `remote_only` 时别指望 §4 的 1.5 s。
+和它带来的首包更晚。**2026-12-02 起局域网直连整条删除（只走远程中继），上面这组对照
+只剩历史意义**——现在的首帧就是远程那一列（真机 6–10 s，含中继握手 2–4 s + 等 GOP），
+别再指望 §4 的 1.5 s。
 
 **③ 多路远程同屏已经不再是坑（2026-11-29 修）**：以前每开一路新 relay，`host/port`
 一变就是一次整进程 `restart()`，正在播的其它格直接 `Demuxing failed` 且不自愈。
@@ -190,8 +192,7 @@ go2rtc 里那条源的生产者不会跟着停（`/api/streams` 里 `producers` 
 ```bash
 # 监控页三段耗时（真 go2rtc + 真摄像头，建真的 MonitorPage）
 .venv\Scripts\python.exe -X utf8 scripts\probe_monitor_load.py
-# 强制走局域网那一档做对照
-set MIHOME_PROBE_NET=lan_first && .venv\Scripts\python.exe -X utf8 scripts\probe_monitor_load.py
+# （原来的 "set MIHOME_PROBE_NET=lan_first" 强制局域网对照 2026-12-02 随局域网删除，跑不了）
 # 多路同屏：热加一路时老路会不会断（真机，用假源当第二路）
 .venv\Scripts\python.exe -X utf8 scripts\probe_camera_multiview.py
 ```

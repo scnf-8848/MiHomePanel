@@ -69,7 +69,7 @@ v2 → v3：`keys` 摊进 `triggers[]`；`prefs.json` 本来就是 v11），确�
 | --- | --- | --- |
 | `prefs.load` | `version < 11` 时丢弃四份顺序 | 不再看版本，字段原样读（本机是 v11） |
 | `prefs._card_style_map` | v3 的 `{"span","template"}` 字典 | 只认字符串样式 id；字典项丢弃 |
-| `prefs.CAMERA_NETWORK_ALIASES` | `"remote"` → `"remote_only"` | 只认当前三档，旧值回落默认 |
+| `prefs.CAMERA_NETWORK_ALIASES` | `"remote"` → `"remote_only"` | 当时改成只认三档；**2026-12-02 整个 `camera_network` 字段已删**（只走远程中继） |
 | `Rule.from_dict` | 单个 `keys` → 一条 `keyboard` 触发 | 只读 `triggers[]`；旧 `keys` 等于没有触发 |
 | `Rule.from_dict` | `mode` 旧字段名 | 只认 `condition_mode`，旧文件按 `all` |
 | `RuleSet.load` | 按版本把家庭名归属置空 | 不再按版本清空；空归属规则仍可编辑后落定 |

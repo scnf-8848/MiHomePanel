@@ -4,7 +4,7 @@
 不复刻调用顺序，直接建**真的 MonitorPage**（临时 prefs + 真设备 + 真 go2rtc +
 真摄像头），测出来的就是用户看到的那一刻：
 
-    page.show()        → showEvent 里的 prepare_streams（同步、在 UI 线程）
+    page.show()        → showEvent（只建卡片，不取流、不预热）
     点播放 → 出画面     → 取址线程 + 80 ms 轮询 + claim + CameraView.play 首帧
     hide() 再 show()   → 退出页面再进来（relay 会话已被 release）
 
@@ -71,10 +71,7 @@ def main() -> int:
     )
     tmp = Path(tempfile.mkdtemp(prefix="mihome-mon-"))
     store = _store(client, state, tmp)
-    net = os.environ.get("MIHOME_PROBE_NET", "").strip()
-    if net:
-        store.prefs.set_camera_network(net)
-    print(f"设备 {node.name}  localip={node.localip!r}  网络偏好 {store.camera_network!r}")
+    print(f"设备 {node.name}  localip={node.localip!r}  通道=远程中继（固定）")
     print(f"go2rtc {find_binary()}")
 
     # 只这一台，选源栏也只列这一台（省掉拓扑）

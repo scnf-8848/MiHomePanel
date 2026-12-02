@@ -75,7 +75,9 @@ HIDDEN_ROOM_ID = "__hidden__"
 #: **删除**——进程级预热不拨号、省不掉首帧，详情页改成打开即自动起流。
 #: 同时 ``camera_network`` 默认值从 ``lan_first`` 改成 ``remote_first``（按对方口径，
 #: 从 mihome_app 取流走中继）。两个改动都只需改默认值/删键，老文件缺键即默认值。
-PREFS_VERSION = 22
+#: v23（2026-12-02）**删除** ``camera_network``：只走远程中继，局域网直连那条路
+#: 整条删掉了。老文件里留着这个键也没事，读进来直接忽略、下次保存就没了。
+PREFS_VERSION = 23
 
 
 def describe_oserror(exc: OSError, target: Path | None = None) -> str:
@@ -105,16 +107,9 @@ HOME_PLACEMENT_DEFAULT = "fixed"
 HOME_STYLES = ("size", "weight", "pill")
 HOME_STYLE_DEFAULT = "size"
 
-# 摄像头取流方式：
-#   lan_first    —— 先走局域网直连（更快、更省摄像头带宽），明确失败或长时间无帧
-#                   时自动切远程中继，只切一次
-#   remote_first —— 先走远程中继；远程建不起来时退回局域网一次（异地/公司网络常用，
-#                   但远程比局域网慢 2–4 秒、且占一个观看位）
-#   remote_only  —— 始终走远程中继，绝不碰局域网（只想走中继时用）
-CAMERA_NETWORKS = ("lan_first", "remote_first", "remote_only")
-#: 2026-11-27 起默认远程优先：详情页打开即自动起流，按另一种桌面端的口径从中继取流。
-#: 字段仍保留——测量脚本（measure_app_play.py）与监控页 / 卡片墙还在读它。
-CAMERA_NETWORK_DEFAULT = "remote_first"
+# 摄像头取流通道：2026-12-02 起固定「只走远程中继」，局域网直连整条删掉了
+# （用户定的）。``camera_network`` 这个偏好键随之取消——老 prefs.json 里还留着它，
+# 读的时候不认、写的时候不再写。
 
 # 顶栏（家庭标签右边那排胶囊）显示哪几块。三块各自独立：
 #   online      —— 当前家庭的「N 台设备 · M 台开启 · …」
@@ -320,9 +315,6 @@ class Prefs:
         self.hidden_scenes: list[str] = []
         self.home_placement = HOME_PLACEMENT_DEFAULT
         self.home_active_style = HOME_STYLE_DEFAULT
-        #: 摄像头取流方式，见 ``CAMERA_NETWORKS``。设置页已移除该开关，
-        #: 默认远程优先；测量脚本仍会在内存里覆盖它做通道对比。
-        self.camera_network = CAMERA_NETWORK_DEFAULT
         #: 顶栏三块胶囊各自显不显示，见 ``HEADER_ITEMS``。每次读都走
         #: ``shows_header``，别直接下标取——老文件 / 手工改坏时不该出 KeyError
         self.header_show: dict[str, bool] = dict.fromkeys(HEADER_ITEMS, HEADER_ITEM_DEFAULT)
@@ -548,9 +540,6 @@ class Prefs:
         bg = str(data.get("widget_bg") or "")
         if _WIDGET_BG_RE.match(bg):
             self.widget_bg = bg.lower()
-        network = str(data.get("camera_network") or "")
-        if network in CAMERA_NETWORKS:
-            self.camera_network = network
         self.speaker_command_did = str(data.get("speaker_command_did") or "")
         # 只认真正的 bool：坏数据时"出声回答"是更安全的方向——把静默读成 True 会
         # 让用户以为指令根本没发出去（音箱一声不出），比"多响一次"难查得多
@@ -622,7 +611,6 @@ class Prefs:
             "hidden": self.hidden,
             "hidden_scenes": self.hidden_scenes,
             "hidden_collapsed": self.hidden_collapsed,
-            "camera_network": self.camera_network,
             "header_show": dict(self.header_show),
             "speaker_command_did": self.speaker_command_did,
             "speaker_silent": self.speaker_silent,
@@ -787,14 +775,6 @@ class Prefs:
         if value not in HOME_STYLES or value == self.home_active_style:
             return False
         self.home_active_style = value
-        self.save()
-        return True
-
-    # -- 摄像头取流方式 --------------------------------------------------
-    def set_camera_network(self, value: str) -> bool:
-        if value not in CAMERA_NETWORKS or value == self.camera_network:
-            return False
-        self.camera_network = value
         self.save()
         return True
 
@@ -1316,8 +1296,6 @@ class Prefs:
 
 
 __all__ = [
-    "CAMERA_NETWORKS",
-    "CAMERA_NETWORK_DEFAULT",
     "CARD_STYLE_DEFAULT",
     "CONSUMABLE_SORTS",
     "CONSUMABLE_SORT_DEFAULT",

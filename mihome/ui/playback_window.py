@@ -422,11 +422,9 @@ class PlaybackWindow(QWidget):
     def _open_worker(self, token: int, seg: RecordSegment) -> None:
         try:
             service = camera_service()
-            # 跟直播走同一条通道：远程设备拿局域网地址起回放只会等到超时。
             url = service.open(
                 self._client,
                 self._node,
-                remote=service.lane(self._did),
                 playback=(seg.start, seg.duration),
             )
         except CameraError as exc:

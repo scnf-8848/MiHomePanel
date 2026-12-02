@@ -16,7 +16,10 @@
 1. ``release(did)`` 关中继的同时 DELETE 掉这条流，**一次都不重启**；
 2. 别的画面在看也照样删自己那条（只影响这一路，不需要"确认没人在看"）；
 3. 取址时源没变、但流被删过 → 重新 PUT；换了源 → DELETE+PUT，都不重启；
-4. 新增一路 / ``prepare`` 热加，也不重启，别的流一个包都不掉。
+4. 新增一路也不重启，别的流一个包都不掉。
+
+2026-12-02 起只走远程中继（局域网直连整条删了），所以这里的源一律带
+``host/port``；"换源"指中继换了端口。
 
     .venv\\Scripts\\python.exe -X utf8 scripts\\verify_camera_release.py
 """
@@ -76,6 +79,9 @@ class FakeRuntime:
     def has_stream(self, did: str) -> bool:
         return f"cam_{did}" in self.live
 
+    def is_playback(self, did: str) -> bool:
+        return False
+
     def set_source(self, src: CameraSource, *, playback: tuple[int, int] | None = None) -> str:
         self.puts.append(src)
         self.playbacks = [*getattr(self, "playbacks", []), playback]
@@ -93,10 +99,10 @@ class FakeRuntime:
 
 
 class FakeSession:
-    port = 32108
     usable = True
 
-    def __init__(self) -> None:
+    def __init__(self, port: int = 32108) -> None:
+        self.port = port
         self.closed = False
 
     def close(self) -> None:
@@ -121,7 +127,8 @@ NODE2 = SimpleNamespace(
     online=True,
 )
 CLIENT = SimpleNamespace(
-    raw=lambda: SimpleNamespace(auth_data={"userId": "u", "passToken": "p"})
+    raw=lambda: SimpleNamespace(auth_data={"userId": "u", "passToken": "p"}),
+    locked=lambda fn: fn(),
 )
 
 
@@ -133,9 +140,16 @@ def make_service(runtime: FakeRuntime) -> CameraService:
     return svc
 
 
-def lan_source() -> CameraSource:
+def remote_source(did: str = NODE.did, name: str = NODE.name, port: int = 32108) -> CameraSource:
+    node = NODE if did == NODE.did else NODE2
     return CameraSource(
-        did=NODE.did, model=NODE.model, localip=NODE.localip, name=NODE.name
+        did=did,
+        model=node.model,
+        localip=node.localip,
+        name=name,
+        remote=True,
+        host="127.0.0.1",
+        port=port,
     )
 
 
@@ -145,7 +159,7 @@ def main() -> int:
         return 0
 
     print("\n1) 关中继：DELETE 这条流，进程不重启")
-    runtime = FakeRuntime([lan_source()])
+    runtime = FakeRuntime([remote_source()])
     svc = make_service(runtime)
     session = FakeSession()
     svc._relays[NODE.did] = session
@@ -156,9 +170,8 @@ def main() -> int:
     check("一次都没重启", runtime.restarts == 0, f"restarts={runtime.restarts}")
 
     print("\n2) 还有别的画面在看：照样只删自己那条，不重启")
-    runtime2 = FakeRuntime([lan_source(), CameraSource(
-        did=NODE2.did, model=NODE2.model, localip=NODE2.localip, name=NODE2.name
-    )], busy=1)
+    runtime2 = FakeRuntime([remote_source(), remote_source(NODE2.did, NODE2.name)])
+    runtime2._busy = 1
     svc2 = make_service(runtime2)
     svc2._relays[NODE.did] = FakeSession()
     svc2.release(NODE.did)
@@ -167,28 +180,31 @@ def main() -> int:
     check("仍然没重启", runtime2.restarts == 0, f"restarts={runtime2.restarts}")
 
     print("\n3) 取址：源没变但流被删过 → 重新 PUT，不重启")
-    runtime3 = FakeRuntime([lan_source()])
+    runtime3 = FakeRuntime([remote_source()])
     svc3 = make_service(runtime3)
+    svc3._relays[NODE.did] = FakeSession(32108)
     runtime3.drop_source(NODE.did)  # 模拟 release 删过
-    url = svc3.open(CLIENT, NODE, remote=False)
+    url = svc3.open(CLIENT, NODE)
     check("重新登记了一次", [s.did for s in runtime3.puts] == [NODE.did],
           str([s.did for s in runtime3.puts]))
+    check("源还是远程中继", bool(runtime3.puts) and runtime3.puts[0].remote)
     check("地址照旧下发", url.endswith(f"cam_{NODE.did}"), url)
     check("没有重启", runtime3.restarts == 0, f"restarts={runtime3.restarts}")
 
-    print("\n4) 取址：换源（例如中继换了端口）→ DELETE+PUT，不重启")
-    runtime4 = FakeRuntime([lan_source()])
+    print("\n4) 取址：中继换了端口 → 换源（DELETE+PUT），不重启")
+    runtime4 = FakeRuntime([remote_source(port=32000)])
     svc4 = make_service(runtime4)
-    svc4._relays[NODE.did] = FakeSession()
-    svc4.open(CLIENT, NODE, remote=True)  # 远程源：host/port 与局域网那条不同
+    svc4._relays[NODE.did] = FakeSession(32108)
+    svc4.open(CLIENT, NODE)
     check("走了一次热更", len(runtime4.puts) == 1, str(len(runtime4.puts)))
-    check("热更的是远程源", runtime4.puts[0].remote and runtime4.puts[0].port == 32108)
+    check("热更到新端口", runtime4.puts[0].port == 32108, str(runtime4.puts[0]))
     check("没有重启", runtime4.restarts == 0, f"restarts={runtime4.restarts}")
 
     print("\n5) 新增一路：只 PUT 新的，已在播的那条不动，不重启")
-    runtime5 = FakeRuntime([lan_source()])
+    runtime5 = FakeRuntime([remote_source()])
     svc5 = make_service(runtime5)
-    svc5.open(CLIENT, NODE2, remote=False)
+    svc5._relays[NODE2.did] = FakeSession(32109)
+    svc5.open(CLIENT, NODE2)
     check("只登记了新的一台", [s.did for s in runtime5.puts] == [NODE2.did],
           str([s.did for s in runtime5.puts]))
     check("老那台仍在进程里", runtime5.has_stream(NODE.did))
@@ -196,21 +212,18 @@ def main() -> int:
     check("配置里两条源都在", {s.did for s in runtime5.sources} == {NODE.did, NODE2.did})
 
     print("\n6) release() 不带 did：只收全部中继，不删流不重启")
-    runtime6 = FakeRuntime([lan_source()])
+    runtime6 = FakeRuntime([remote_source()])
     svc6 = make_service(runtime6)
     svc6._relays[NODE.did] = FakeSession()
     svc6.release()
     check("没删流", not runtime6.drops, str(runtime6.drops))
     check("没重启", runtime6.restarts == 0, f"restarts={runtime6.restarts}")
 
-    print("\n7) prepare：进程在跑时逐条热加，不重启")
-    runtime7 = FakeRuntime([lan_source()])
+    print("\n7) warm()：进程已在跑就什么都不动")
+    runtime7 = FakeRuntime([remote_source()])
     svc7 = make_service(runtime7)
-    count = svc7.prepare(CLIENT, [NODE, NODE2])
-    check("返回登记台数", count == 2, str(count))
-    check("只热加了缺的那台", [s.did for s in runtime7.puts] == [NODE2.did],
-          str([s.did for s in runtime7.puts]))
-    check("已在的那台没被重登记", runtime7.has_stream(NODE.did))
+    check("返回 True", svc7.warm(CLIENT) is True)
+    check("没有 PUT 任何源", not runtime7.puts, str(runtime7.puts))
     check("没有重启", runtime7.restarts == 0, f"restarts={runtime7.restarts}")
 
     print()

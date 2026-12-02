@@ -536,8 +536,9 @@ def current() -> int:
 def begin(label: str, did: str = "", *, context: dict[str, str] | None = None) -> int:
     """开一条记录，返回 token；关掉探针时返回 0。
 
-    ``context`` 目前只认两个键：``camera_ip``（摄像头 ``localip``）和
-    ``preference``（``camera_network`` 档位），用来拼记录开头的「环境」行。
+    ``context`` 目前只认两个键：``camera_ip``（摄像头 ``localip``，只作信息）和
+    ``preference``（通道说明，2026-12-02 起固定 ``remote_only``），用来拼记录开头
+    的「环境」行。
     """
     if not on:
         return 0

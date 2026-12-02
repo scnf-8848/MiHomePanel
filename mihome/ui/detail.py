@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import timing
-from ..core.camera import CameraError, is_camera, probe_local
+from ..core.camera import CameraError, is_camera
 from ..core.camera import shared as camera_service
 from ..core.catalog import format_value
 from ..core.enum_text import prop_short
@@ -508,22 +508,16 @@ class DetailDialog(QDialog):
         # 不用跨线程信号：窗口关掉之后线程还在跑，回调到已销毁的控件会出事。
         self._cam_url = ""
         self._cam_wants_play = False
-        #: 当前地址是不是远程中继通道；以及本次打开是否已经自动换过一次通道
-        self._cam_remote = False
-        self._cam_fallback = False
-        #: 最近一次可达性探测的结果 (是否可达, 耗时 ms, 说明)；没探测过是 None
-        self._cam_probe: tuple[bool, float, str] | None = None
-        #: 探测判定不通、于是直接走了远程（只影响日志里的通道名）
-        self._cam_probe_failed = False
+        #: 当前地址是不是远程中继通道（2026-12-02 起恒为 True，只留给日志和
+        #: 播放会话登记用；局域网直连那条路已经整条删掉）
+        self._cam_remote = True
         #: 播放器报错的时刻，用来算"报错→回落"的间隔
         self._cam_error_at = 0.0
         # 【取流计时】core/timing.py 的记录号，不参与取流逻辑
         self._cam_play_token = 0
         self._cam_job_token = 0
         self._cam_job: threading.Thread | None = None
-        self._cam_results: queue.SimpleQueue[
-            tuple[str, str, str, bool, tuple[bool, float, str] | None]
-        ] = queue.SimpleQueue()
+        self._cam_results: queue.SimpleQueue[tuple[str, str, str]] = queue.SimpleQueue()
         self._cam_poll = QTimer(self)
         self._cam_poll.setInterval(80)
         self._cam_poll.timeout.connect(self._collect_camera)
@@ -621,13 +615,13 @@ class DetailDialog(QDialog):
         QTimer.singleShot(0, self._auto_start_camera)
 
     def _cam_begin(self, label: str) -> int:
-        """【取流计时】开一条记录，顺带把摄像头地址和偏好交给「环境」行。"""
+        """【取流计时】开一条记录，顺带把摄像头地址和通道交给「环境」行。"""
         return timing.begin(
             label,
             self.state.did,
             context={
                 "camera_ip": str(getattr(self.state.node, "localip", "") or ""),
-                "preference": str(self.store.camera_network or ""),
+                "preference": "remote_only",
             },
         )
 
@@ -717,49 +711,9 @@ class DetailDialog(QDialog):
         self._cam_auto_started = True
         self._start_camera()
 
-    def _pref(self) -> str:
-        """取流方式偏好：lan_first / remote_first / remote_only。"""
-        return str(self.store.camera_network or "")
-
-    def _remote_wanted(self) -> bool:
-        """这一次该不该走远程：仅远程、远程优先（未回落后）、已回落过、或没有局域网地址。"""
-        pref = self._pref()
-        if pref == "remote_only":
-            return True
-        if pref == "remote_first":
-            # 远程优先：自动换过一次通道之后就换到局域网
-            return not self._cam_fallback
-        if self._cam_fallback:  # lan_first 回落过一次
-            return True
-        if self._cam_probe_failed:
-            return True
-        st = self.store.devices.get(self.state.did, self.state)
-        return not str(getattr(st.node, "localip", "") or "")
-
-    def _lane_text(self, remote: bool) -> str:
-        """【取流计时】日志里的通道名；只读偏好与本次状态，不参与选择。"""
-        pref = self._pref()
-        if remote:
-            if pref == "remote_only":
-                return "远程中继（仅远程）"
-            if pref == "remote_first" and not self._cam_fallback:
-                return "远程中继（远程优先）"
-            if self._cam_probe_failed:
-                return "远程中继（探测不通）"
-            if self._cam_fallback:
-                return "远程中继（局域网回落）"
-            return "远程中继"
-        if self._cam_fallback:
-            return "局域网直连（远程回落）"
-        return "局域网直连"
-
-    def _probe_text(self) -> str:
-        """【取流计时】把最近一次可达性探测结果写成一句话。"""
-        probe = self._cam_probe
-        if probe is None:
-            return "无结果"
-        ok, ms, detail = probe
-        return f"{'可达' if ok else '不通'} {ms:.0f} ms（{detail}）"
+    def _lane_text(self) -> str:
+        """【取流计时】日志里的通道名。2026-12-02 起只有远程中继一条路。"""
+        return "远程中继"
 
     def _start_camera(self) -> None:
         """用户点了播放：地址已就绪就直接连，否则后台取完再连。"""
@@ -774,62 +728,41 @@ class DetailDialog(QDialog):
             return
         if self._cam_play_token:
             timing.end_on(self._cam_play_token, "被新的播放请求替代")
-        lane = self._lane_text(self._remote_wanted())
-        self._cam_play_token = self._cam_begin(lane)
+        self._cam_play_token = self._cam_begin(self._lane_text())
         # UI 线程的后续打点（播放器状态 / 首帧）归这条记录
         timing.bind(self._cam_play_token)
         self._cam_error_at = 0.0
         timing.mark("点下播放", f"地址已就绪={bool(self._cam_url)}")
-        if self._cam_probe is not None:
-            probe_text = self._probe_text()
-        elif self._remote_wanted():
-            probe_text = "跳过（本次不走局域网）"
-        else:
-            probe_text = "地址未就绪，取流线程里探测"
-        timing.mark("快速可达性预判", probe_text)
         if self._cam_url:
             timing.mark("使用已准备好的地址")
-            timing.mark("实际通道", self._lane_text(self._cam_remote))
+            timing.mark("实际通道", self._lane_text())
             self._start_playback()
             return
         self._cam_wants_play = True
         if self._cam_job is not None:
             timing.mark("等待后台取流结果")
             return
-        self._spawn_camera_open(
-            remote=self._remote_wanted(), token=self._cam_play_token
-        )
+        self._spawn_camera_open(token=self._cam_play_token)
 
     def _start_playback(self) -> None:
-        """把已就绪的地址交给播放器，并告诉它这次失败后要不要本地重连。
-
-        局域网优先的局域网会话：明确失败直接交给外层切远程中继（只切一次），
-        不再对同一个局域网地址 ``setSource`` 重连。
-        """
+        """把已就绪的地址交给播放器。"""
         if self._camera is None:
             return
         playbacks().set_url(self._camera, self._cam_url, self._cam_remote)
-        self._camera.set_immediate_fallback(
-            self._pref() == "lan_first" and not self._cam_remote
-        )
         self._cam_live = True
         self._cam_started = time.monotonic()
         self._cam_watchdog.start()
         self._camera.play(self._cam_url)
 
-    def _spawn_camera_open(
-        self, remote: bool | None = None, token: int = 0, allow_remote: bool = True
-    ) -> None:
+    def _spawn_camera_open(self, token: int = 0) -> None:
         if self._cam_job is not None:
             return  # 已经在取了；结果回来时会看 _cam_wants_play 决定要不要接画面
-        if remote is None:
-            remote = self._remote_wanted()
         if token:
             self._cam_job_token = token
         st = self.store.devices.get(self.state.did, self.state)
         self._cam_job = threading.Thread(
             target=self._camera_open_worker,
-            args=(self.store.client, st.node, st.did, bool(remote), token, allow_remote),
+            args=(self.store.client, st.node, st.did, token),
             daemon=True,
         )
         self._cam_job.start()
@@ -840,57 +773,32 @@ class DetailDialog(QDialog):
         client: Any,
         node: Any,
         did: str,
-        remote: bool,
         token: int = 0,
-        allow_remote: bool = True,
     ) -> None:
         """后台线程：起 go2rtc（必要时先建 relay）、拿 RTSP 地址。只碰 core，不碰控件。"""
         timing.bind(token)
-        timing.mark("后台取流线程开始", f"remote={remote}")
-        probe: tuple[bool, float, str] | None = None
-        if not remote:
-            # 局域网优先，或远程优先失败后换回局域网：都先探一下通不通
-            localip = str(getattr(node, "localip", "") or "")
-            if localip:
-                # 几百毫秒的 UDP 探测，不通就别让用户先等一轮局域网失败
-                probe = probe_local(localip)
-                timing.mark("可达性探测", self._probe_text_of(probe))
-                if not probe[0]:
-                    if not allow_remote:
-                        # 从远程切回局域网这一路：探测不通就只汇报，别再偷偷建远程会话
-                        timing.mark("探测不通：局域网这一路到此为止，不再兜回远程")
-                        self._cam_results.put(
-                            (did, "", "局域网不可达", False, probe)
-                        )
-                        return
-                    remote = True
-                    timing.mark("探测不通：直接走远程中继")
+        timing.mark("后台取流线程开始", "远程中继")
         try:
-            url = camera_service().open(client, node, remote=remote)
+            url = camera_service().open(client, node)
         except CameraError as exc:
             timing.mark("后台取流失败", str(exc))
             camera_service().release(did)  # 取流失败别把远程会话留在后台占位
-            self._cam_results.put((did, "", str(exc), remote, probe))
+            self._cam_results.put((did, "", str(exc)))
         except Exception as exc:  # noqa: BLE001 - 外部进程 + 网络，兜底别让详情页崩掉
             timing.mark("后台取流异常", str(exc))
             camera_service().release(did)
-            self._cam_results.put((did, "", f"取流失败：{exc}", remote, probe))
+            self._cam_results.put((did, "", f"取流失败：{exc}"))
         else:
             timing.mark("后台取流完成", url)
             # 顺手问一次这个构建支不支持云台（本机 HTTP，几毫秒；官方构建 404）
             self._cam_ptz_ok = camera_service().ptz_supported()
-            self._cam_results.put((did, url, "", remote, probe))
-
-    @staticmethod
-    def _probe_text_of(probe: tuple[bool, float, str]) -> str:
-        ok, ms, detail = probe
-        return f"{'可达' if ok else '不通'} {ms:.0f} ms（{detail}）"
+            self._cam_results.put((did, url, ""))
 
     def _collect_camera(self) -> None:
         """主线程：收后台取流结果，按用户有没有点播放决定接不接画面。"""
         while True:
             try:
-                did, url, error, remote, probe = self._cam_results.get_nowait()
+                did, url, error = self._cam_results.get_nowait()
             except queue.Empty:
                 break
             self._cam_job = None
@@ -907,25 +815,13 @@ class DetailDialog(QDialog):
             if self._camera is None or did != self.state.did:
                 continue
             self._cam_url = url
-            self._cam_remote = remote
-            if probe is not None:
-                self._cam_probe = probe
-                self._cam_probe_failed = not probe[0]
+            self._cam_remote = True
             if job_token and url:
-                timing.mark_on(job_token, "实际通道", self._lane_text(bool(remote)))
+                timing.mark_on(job_token, "实际通道", self._lane_text())
             if not url:
                 if play:
                     self._cam_live = False
-                    # 探测就判了不通：不算播放器报错，直接换远程，不闪一下错误
-                    if (
-                        probe is not None
-                        and not probe[0]
-                        and self._try_channel_switch("可达性探测不通")
-                    ):
-                        continue
                     self._camera.show_error(error)
-                    # show_error 会同步触发 ERROR，外层可能已经自动换了通道（新任务已起）；
-                    # 那条记录留给新通道，别在这里结束掉
                     if self._cam_job is None and self._cam_play_token:
                         timing.end_on(self._cam_play_token, "失败", error)
                         self._cam_play_token = 0
@@ -955,21 +851,17 @@ class DetailDialog(QDialog):
                 self._cam_play_token = 0
             playbacks().forget(self._camera)
             camera_service().release(self.state.did)
-            if self._cam_remote:
-                self._cam_url = ""
+            self._cam_url = ""
         if state == CameraView.PLAYING:
             timing.mark("进入播放态（首帧已解码）")
         if state == CameraView.ERROR:
             # 下次重试让外层重新确认 go2rtc 和地址（进程还活着时这一步几乎不耗时）
             self._cam_url = ""
             self._cam_error_at = time.monotonic()
-            if self._try_channel_switch("播放器报错"):
-                return
-            # 有在途任务时（例如刚切了通道）记录归它，别在这里提前收尾
             if self._cam_play_token and self._cam_job is None:
                 timing.end_on(self._cam_play_token, "失败", "播放器报错")
                 self._cam_play_token = 0
-            # 已经没有下一次自动重试：把观看位放掉，别让别处一直看到"另一路正在播放"。
+            # 把观看位放掉，别让别处一直看到"另一路正在播放"。
             # 只清所有权，不 stop/release_player——错误界面要留着给用户点重试。
             did = playbacks().forget(self._camera)
             if did:
@@ -1010,10 +902,10 @@ class DetailDialog(QDialog):
             self._cam_play_token = 0
 
     def _watch_camera(self) -> None:
-        """没报错却长时间没出帧：兜底换一次通道，而不是干等播放器超时。
+        """没报错却长时间没出帧：兜底停一次，别让用户对着黑屏干等。
 
-        明确失败（errorOccurred / Could not open file / InvalidMedia）不走这里，
-        那条路径在 ``_on_camera_state(ERROR)`` 里立刻换。
+        只有远程中继一条通道（2026-12-02 起），没有"换一条再试"这回事；这里只
+        负责把看门狗停掉并把错误摆出来，用户点重试就是重新走一次 open。
         """
         if not self._cam_live:
             self._cam_watchdog.stop()
@@ -1021,54 +913,9 @@ class DetailDialog(QDialog):
         if time.monotonic() - self._cam_started < 9.0:
             return
         self._cam_watchdog.stop()
-        self._try_channel_switch("9 秒看门狗：无报错但没出帧")
-
-    def _try_channel_switch(self, reason: str = "") -> bool:
-        """自动换一次通道：局域网→远程（局域网优先），或远程→局域网（远程优先）。
-
-        只换一次（``_cam_fallback`` 记住），``remote_only`` 从不自动换。
-        换通道是重新取一个地址、再 ``play()``，不会对同一个地址反复 ``setSource``。
-        """
-        if self._cam_fallback or self._cam_job is not None:
-            return False
-        pref = self._pref()
-        if pref == "remote_only":
-            return False
-        st = self.store.devices.get(self.state.did, self.state)
-        if self._cam_remote:
-            if pref != "remote_first":
-                return False
-            if not str(getattr(st.node, "localip", "") or ""):
-                return False
-            target_remote = False
-        else:
-            target_remote = True
-        self._cam_fallback = True
-        if not target_remote:
-            self._cam_probe_failed = False
-        if self._cam_play_token:
-            lane = self._lane_text(target_remote)
-            timing.set_label(lane, token=self._cam_play_token)
-            gap = ""
-            if self._cam_error_at:
-                gap = f"，距报错 {(time.monotonic() - self._cam_error_at) * 1000:.0f} ms"
-                self._cam_error_at = 0.0
-            timing.mark("触发通道切换", f"{reason or '未知原因'}{gap} → {lane}")
-        self._cam_wants_play = True
+        self._cam_live = False
         if self._camera is not None:
-            if target_remote:
-                self._camera.show_progress(
-                    "局域网直连不可用", "正在尝试远程中继…"
-                )
-            else:
-                self._camera.show_progress("远程中继不可用", "正在尝试局域网直连…")
-        # 换到局域网时如果探测不通，就到此为止：远程刚刚已经试过了，别再兜回去
-        self._spawn_camera_open(
-            remote=target_remote,
-            token=self._cam_play_token,
-            allow_remote=target_remote,
-        )
-        return True
+            self._camera.show_error("9 秒内没有画面，点重试再试一次")
 
     @property
     def camera_view(self) -> CameraView | None:

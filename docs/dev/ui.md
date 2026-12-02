@@ -2264,11 +2264,15 @@ head。容器高度取自身 `sizeHint`（26），贴住 8px 顶边，三页标�
 
 **2026-11-27 用户决定取消摄像头的所有设置项**：详情页改成打开即自动起流（会话级），
 设置页「取流方式」下拉与「摄像头预热」开关同轮删除，设备页只留一张说明卡（说明这是
-有意设计，不是设置项丢了）。取流通道固定**远程优先、失败退回局域网**
-（`CAMERA_NETWORK_DEFAULT = remote_first`），底层 `camera_network` 字段保留给测量脚本
-`measure_app_play.py` 在内存里覆盖做通道对比；`camera_preheat` 字段从 prefs v22 起
-**彻底移除**（老文件残留的键被 load 忽略、不写回）。自动起流的路由验证见
-`scripts/verify_camera_autoplay.py`（15 项）+ `scripts/verify_prefs.py`（落盘 / 坏值）。
+有意设计，不是设置项丢了）。`camera_preheat` 字段从 prefs v22 起**彻底移除**（老文件
+残留的键被 load 忽略、不写回）。自动起流的路由验证见 `scripts/verify_camera_autoplay.py`
+（15 项）+ `scripts/verify_prefs.py`（落盘 / 坏值）。
+
+**2026-12-02 取流方式也整个没了**：用户要求「不要走局域网，直接把局域网部分删掉，只走
+远程」。于是 `camera_network` 字段（prefs v23 删）、`set_camera_network()`、`--lane`
+参数、详情页 / 多路页的通道切换与探测（`probe_local` / `_try_channel_switch` /
+监控页预热地址）全部删除，测量脚本也不再能切通道。**设备页那张说明卡改成「只走远程
+中继（局域网直连已取消）」**——它现在是"这条策略没有开关"的解释牌，不是设置项。
 
 ## 排序与隐藏设备
 

@@ -1399,12 +1399,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self._drain_scene_requests())
 
     def _warm_camera_service(self) -> None:
-        """把 go2rtc 子进程提前拉起来（只登记源，不取流、不占观看位）。
+        """把 go2rtc 子进程提前拉起来（不起流、不占观看位）。
 
-        ``camera_service().prepare()`` 是监控页进页面时用的同一个入口：配置里挂上
-        ``xiaomi://`` 源，但 go2rtc 的 producer 是惰性的——没有消费者连 RTSP 就不
-        拨号、不建会话、不占观看位（2026-11-19 实测，``/api/streams`` 里 consumers
-        为 null、日志零 dial 行）。
+        2026-12-02 起只走远程中继，源要现建 relay 才知道地址，所以这里只剩"把子
+        进程和换票缓存暖上"这一件事（``CameraService.warm``）。
 
         为什么值得在启动时做：2026-11-28 掐表，程序启动 3 s 后再开同一台摄像头，
         首帧 3.45 s；把 go2rtc 提前起来（并让它后台把云端换票做好）后 2.61 s。
@@ -1413,14 +1411,13 @@ class MainWindow(QMainWindow):
         """
         if self._camera_warmed:
             return
-        nodes = [st.node for st in self.store.devices.values()]
-        if not nodes:
+        if not self.store.devices:
             return  # 这一轮设备表还是空的（未登录 / 首次加载没回来），下次再试
         self._camera_warmed = True
 
         def job() -> None:
             try:
-                camera_service().prepare(self.store.client, nodes)
+                camera_service().warm(self.store.client)
             except Exception as exc:  # noqa: BLE001 - 预热失败只影响首帧快慢
                 applog.log("camera", f"进程级预热失败：{exc}")
 

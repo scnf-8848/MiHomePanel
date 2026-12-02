@@ -123,7 +123,8 @@ def main() -> int:
     states: list[str] = []
     view.state_changed.connect(states.append)
 
-    client = SimpleNamespace(raw=lambda: api)
+    # 2026-12-02 起只走远程中继：取址要建 relay，得借 Client 的串行锁
+    client = SimpleNamespace(raw=lambda: api, locked=lambda fn: fn())
     print("\n[1] 起 go2rtc 并登记流")
     t0 = time.time()
     try:

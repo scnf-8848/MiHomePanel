@@ -13,10 +13,8 @@
 
 **进页面不自动播**（2026-11-19 用户定）：格子里放"上次那一帧的模糊图 + 播放键"，
 点了才取流。因为监控页是"进来看一眼"的页面，一进去就 6 路同时软解，风扇会先响起来；
-而"上次那一帧"已经足够认出是哪台、画面里大概有什么。代价是点播放要等一下，所以
-进来时先把**源和地址**备好（``prepare_streams`` + ``prefetch_urls``）：go2rtc 里
-源已登记（不用为第一路重启进程）、RTSP 地址已到手（不必等一轮取址），点下去只剩
-播放器连流这一件事。
+而"上次那一帧"已经足够认出是哪台、画面里大概有什么。代价是点播放要等一轮取址
+（2026-12-02 起只走远程中继，地址必须现建 relay 才有，预热水不到）。
 
 封面怎么来：播放中每 ``THUMB_REFRESH_SECONDS`` 秒把当前帧模糊存一次；停播 / 换布局 /
 关页面之前，把最后一帧存一次。落盘所以在重启程序后仍然有（``cache/thumbs/``）。
@@ -588,8 +586,6 @@ class _Job:
 
     did: str
     token: int
-    remote: bool
-    allow_remote: bool
     cell: CameraCell = field(repr=False)
 
 
@@ -613,16 +609,7 @@ class MonitorPage(QWidget):
         #: 正在取址的格子：did → token。切格 / 切页 / 停播都靠它作废旧任务
         self._pending: dict[str, int] = {}
         self._token = 0
-        self._results: queue.SimpleQueue[tuple[str, int, str, str, bool]] = queue.SimpleQueue()
-        #: 预热到的 RTSP 地址：did → (url, remote, go2rtc 的 epoch)。epoch 变了就
-        #: 说明子进程重起过、端口可能换了，这份缓存作废（见 ``core/camera.py``）
-        self._urls: dict[str, tuple[str, bool, int]] = {}
-        #: 正在预热的 did → token（与 ``_pending`` 分开：预热失败不影响点播放）
-        self._prefetching: dict[str, int] = {}
-        self._prefetch_token = 0
-        self._prefetch_results: queue.SimpleQueue[
-            tuple[str, int, str, bool, int]
-        ] = queue.SimpleQueue()
+        self._results: queue.SimpleQueue[tuple[str, int, str, str]] = queue.SimpleQueue()
         #: 每台设备上次刷封面的时间（monotonic），按 ``THUMB_REFRESH_SECONDS`` 节流
         self._snap_at: dict[str, float] = {}
         self._poll = QTimer(self)
@@ -850,8 +837,7 @@ class MonitorPage(QWidget):
         self._fill_rail()
         self._apply_cells()
         self._update_hint()
-        # 格子里可能刚换了设备（含从别的家庭切回来）：把地址补预热上
-        self.prefetch_urls()
+        # 2026-12-02 起只走远程中继，地址要现建 relay，没有可预热的地址
 
     def _home_cameras(self) -> list[DeviceState]:
         home = self.store.active_home
@@ -1078,7 +1064,6 @@ class MonitorPage(QWidget):
         did = cell.did
         if did:
             self._pending.pop(did, None)
-            self._prefetching.pop(did, None)
             # 停之前把手上这一帧存成封面：``stop()`` 会清掉 ``_image``，之后就只剩
             # 上一张（也许是十分钟前的）了。用户要的是"最后一帧"
             if cell.view is not None:
@@ -1102,19 +1087,9 @@ class MonitorPage(QWidget):
         if playbacks().session_of(view) is not None:
             return  # 这一格已经在播，重复点播放键不做任何事（暂停/继续由控件自己管）
 
-        # 预热过就直接开播：省掉一次线程 + 取址锁 + 80ms 轮询的往返。
-        # 地址只在 go2rtc 没重起过时可信——端口是动态挑的（``_urls`` 里带着 epoch）
-        cached = self._urls.pop(did, None)
-        if cached is not None and cached[2] == camera_service().epoch:
-            self._play_url(cell, did, cached[0], cached[1])
-            return
-        # 缓存没命中：作废这一台的预热（还在跑的会自己取消），别再并行取一次
-        self._prefetching.pop(did, None)
-
         self._token += 1
         token = self._token
         self._pending[did] = token
-        remote = self._wants_remote(state)
         cell.show_progress("正在取流…", f"{state.name}")
         # 取流在子线程做，结果进 _results 队列，靠这个 80ms 的定时器在主线程取出来
         # 再 claim + 播放。**这里必须 start**：漏了它线程照样跑完、地址也拿到了，但
@@ -1122,34 +1097,21 @@ class MonitorPage(QWidget):
         self._poll.start()
         threading.Thread(
             target=self._work,
-            args=(_Job(did=did, token=token, remote=remote,
-                       allow_remote=remote or self._allow_fallback(), cell=cell),),
+            args=(_Job(did=did, token=token, cell=cell),),
             daemon=True,
         ).start()
 
-    def _play_url(self, cell: CameraCell, did: str, url: str, remote: bool) -> None:
-        """地址到手 → 登记会话 → 开播。取址两条路径（现取 / 预热）共用这一步。"""
+    def _play_url(self, cell: CameraCell, did: str, url: str) -> None:
+        """地址到手 → 登记会话 → 开播。"""
         view = cell.ensure_view()
         if playbacks().session_of(view) is not None:
             return
-        if not playbacks().claim(view, did, url, remote, SURFACE_MONITOR):
+        if not playbacks().claim(view, did, url, True, SURFACE_MONITOR):
             cell.show_message("这台设备已在其他画面里播放")
             camera_service().release(did)
             return
         view.play(url)
         self._update_hint()
-
-    def _allow_fallback(self) -> bool:
-        return str(self.store.camera_network or "") != "remote_only"
-
-    def _wants_remote(self, state: DeviceState) -> bool:
-        pref = str(self.store.camera_network or "")
-        if pref == "remote_only":
-            return True
-        localip = str(getattr(state.node, "localip", "") or "")
-        if pref == "remote_first":
-            return True
-        return not localip
 
     def _alive(self, did: str, token: int) -> bool:
         return self._pending.get(did) == token
@@ -1157,45 +1119,29 @@ class MonitorPage(QWidget):
     def _work(self, job: _Job) -> None:
         state = self.store.devices.get(job.did)
         if state is None:
-            self._results.put((job.did, job.token, "", "设备已不存在", job.remote))
+            self._results.put((job.did, job.token, "", "设备已不存在"))
             return
-        node = state.node
-        remote = job.remote
         try:
             url = camera_service().open(
-                self.store.client, node,
-                remote=remote,
+                self.store.client,
+                state.node,
                 guard=lambda: self._alive(job.did, job.token),
             )
         except CameraError as exc:
             if exc.kind == "cancelled":
-                self._results.put((job.did, job.token, "", "", remote))
+                self._results.put((job.did, job.token, "", ""))
                 return
-            if remote or not job.allow_remote:
-                self._results.put((job.did, job.token, "", str(exc), remote))
-                return
-            # 局域网明确失败：只在取址阶段回落到远程一次（与详情页同一策略），
-            # 不做首帧后的看门狗——6 路各自看门狗互相打断的复杂度不值
-            try:
-                url = camera_service().open(
-                    self.store.client, node,
-                    remote=True,
-                    guard=lambda: self._alive(job.did, job.token),
-                )
-                remote = True
-            except CameraError as exc2:
-                text = "" if exc2.kind == "cancelled" else str(exc2)
-                self._results.put((job.did, job.token, "", text, True))
-                return
-        except Exception as exc:  # noqa: BLE001 - 外部进程 + 网络，兜底别让页面崩
-            self._results.put((job.did, job.token, "", f"取流失败：{exc}", remote))
+            self._results.put((job.did, job.token, "", str(exc)))
             return
-        self._results.put((job.did, job.token, url, "", remote))
+        except Exception as exc:  # noqa: BLE001 - 外部进程 + 网络，兜底别让页面崩
+            self._results.put((job.did, job.token, "", f"取流失败：{exc}"))
+            return
+        self._results.put((job.did, job.token, url, ""))
 
     def _collect(self) -> None:
         while True:
             try:
-                did, token, url, error, remote = self._results.get_nowait()
+                did, token, url, error = self._results.get_nowait()
             except queue.Empty:
                 break
             if not self._alive(did, token):
@@ -1209,9 +1155,8 @@ class MonitorPage(QWidget):
                 if error:
                     cell.show_message(error)
                 continue
-            self._play_url(cell, did, url, remote)
-        self._collect_prefetch()
-        if not self._pending and not self._prefetching:
+            self._play_url(cell, did, url)
+        if not self._pending:
             self._poll.stop()
 
     # -- 封面 ------------------------------------------------------------
@@ -1245,77 +1190,10 @@ class MonitorPage(QWidget):
             if cell.did == did:
                 cell.set_poster(pix)
 
-    # -- 预热 ------------------------------------------------------------
-    def prefetch_urls(self) -> None:
-        """把格子里这些设备的 RTSP 地址先要到手（**不取流**）。
-
-        进来时跑一次，点播放时 ``_start`` 直接命中缓存，少一次线程 + 取址锁 +
-        一轮 80ms 轮询。只预热局域网：远程要真建一条 P2P 会话，用户还没点播放就
-        先占设备一个观看位不合适——而远程那步本来也没法靠预热省掉。
-        """
-        if not self.isVisible():
-            return
-        epoch = camera_service().epoch
-        # 已经在播的不要再预热：``open(remote=False)`` 会顺手关掉这台设备的远程
-        # 会话（``CameraService._open`` 的局域网分支），把别人正在看的画面掐掉。
-        # 详情页/卡片墙与监控页共用一台设备的情况真的会发生。
-        playing = {
-            session.did
-            for session in (playbacks().session_of(v) for v in playbacks().views())
-            if session is not None
-        }
-        for cell in self._cells:
-            did = cell.did
-            if not did or did in playing or did in self._pending or did in self._prefetching:
-                continue
-            cached = self._urls.get(did)
-            if cached is not None and cached[2] == epoch:
-                continue
-            state = self.store.devices.get(did)
-            if state is None or not state.online or self._wants_remote(state):
-                continue
-            self._prefetch_token += 1
-            token = self._prefetch_token
-            self._prefetching[did] = token
-            self._poll.start()
-            threading.Thread(
-                target=self._prefetch_work, args=(did, token), daemon=True
-            ).start()
-
-    def _prefetch_work(self, did: str, token: int) -> None:
-        state = self.store.devices.get(did)
-        if state is None:
-            self._prefetch_results.put((did, token, "", False, 0))
-            return
-        try:
-            url = camera_service().open(
-                self.store.client, state.node,
-                remote=False,
-                guard=lambda: self._prefetching.get(did) == token,
-            )
-        except Exception:  # noqa: BLE001 - 预热失败不打扰用户，点播放时再取一次
-            self._prefetch_results.put((did, token, "", False, 0))
-            return
-        # epoch 在 open 之后取：open 自己也可能重启 go2rtc，那样地址才刚算对
-        self._prefetch_results.put((did, token, url, False, camera_service().epoch))
-
-    def _collect_prefetch(self) -> None:
-        while True:
-            try:
-                did, token, url, remote, epoch = self._prefetch_results.get_nowait()
-            except queue.Empty:
-                break
-            if self._prefetching.get(did) != token:
-                continue  # 已经停播 / 换格 / 离开页面
-            self._prefetching.pop(did, None)
-            if url:
-                self._urls[did] = (url, remote, epoch)
-
     # -- 生命周期 --------------------------------------------------------
     def stop_all(self) -> None:
         """停掉本页所有画面并归还观看位（离开页面 / 换布局 / 退出时调）。"""
         self._pending.clear()
-        self._prefetching.clear()
         self._poll.stop()
         # **先存封面再停**：停播会清掉控件里的最后一帧，之后就只剩上一次（也许
         # 十分钟前）存的那张。这也是用户说的"用最后一帧当封面"。
@@ -1326,30 +1204,6 @@ class MonitorPage(QWidget):
         for cell in self._cells:
             cell.release_player_only()
         self._update_hint()
-
-    def prepare_streams(self) -> int:
-        """进页面时把当前家庭的摄像头源一次性登记进 go2rtc（返回排队登记的台数）。
-
-        **不在 UI 线程里跑**：``prepare`` 要拿取流服务的锁，而那个锁可能正被
-        relay 握手（几秒）占着；以前同步调，进页面就会卡这么一下（2026-11-29 实测
-        首次进页面 864 ms）。而且 2026-11-29 起 ``prepare`` 是逐条热加（不重启进程），
-        失败也只影响那一路的首格延迟，所以后台跑、不回报。
-
-        顺序也不怕乱：点播放时 ``_work`` 走同一个锁，一定排在这次登记之后。
-        """
-        nodes = [s.node for s in self._home_cameras()]
-        if not nodes:
-            return 0
-        client = self.store.client
-
-        def job() -> None:
-            try:
-                camera_service().prepare(client, nodes)
-            except Exception:  # noqa: BLE001 - 预置失败只影响首格多等一次重启
-                pass
-
-        threading.Thread(target=job, name="monitor-prepare", daemon=True).start()
-        return len(nodes)
 
     def set_palette(self, palette: theme.Palette) -> None:
         self._p = palette
@@ -1368,9 +1222,8 @@ class MonitorPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        # 不自动播（用户 2026-11-19 定）：只把源与地址备好，画面等用户点播放键。
-        self.prepare_streams()
-        self.prefetch_urls()
+        # 不自动播（用户 2026-11-19 定）：画面等用户点播放键。
+        # 2026-12-02 起只走远程中继，地址必须现建 relay 才有，预热没有意义。
 
 
 __all__ = [

@@ -21,11 +21,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _TMP = Path(tempfile.mkdtemp(prefix="mihome-autoplay-"))
 os.environ["MIHOME_DATA_DIR"] = str(_TMP / "data")
 
-from mihome.core.prefs import (  # noqa: E402
-    CAMERA_NETWORK_DEFAULT,
-    PREFS_VERSION,
-    Prefs,
-)
+from mihome.core.prefs import PREFS_VERSION, Prefs  # noqa: E402
+
 from mihome.ui.detail import DetailDialog  # noqa: E402
 from mihome.ui.main_window import MainWindow  # noqa: E402
 from mihome.ui.settings import SettingsDialog  # noqa: E402
@@ -94,12 +91,11 @@ def main() -> None:
         case._auto_start_camera()
         check(f"{name}：跳过", case.started, 0)
 
-    # 偏好层：预热字段已删、取流默认远程优先、设置页无摄像头开关
+    # 偏好层：预热字段与取流方式都已删（2026-12-02 起只走远程中继）
     prefs = Prefs(_TMP / "prefs.json")
     check("camera_preheat 字段已移除", hasattr(prefs, "camera_preheat"), False)
-    check("取流默认远程优先", CAMERA_NETWORK_DEFAULT, "remote_first")
-    check("取流字段默认", prefs.camera_network, "remote_first")
-    check("偏好版本 v22", PREFS_VERSION, 22)
+    check("取流方式字段已移除", hasattr(prefs, "camera_network"), False)
+    check("偏好版本 v23", PREFS_VERSION, 23)
 
     # 设置页已无两个开关的信号 / 控件方法
     check("设置页无预热信号", hasattr(SettingsDialog, "camera_preheat_changed"), False)
@@ -109,8 +105,9 @@ def main() -> None:
     check("无旧 _prefetch_camera", hasattr(DetailDialog, "_prefetch_camera"), False)
     check("有 _auto_start_camera", callable(getattr(DetailDialog, "_auto_start_camera", None)), True)
 
-    # 进程级预热：启动时把 go2rtc 拉起来（只登记源，不取流）。2026-11-28 加，
-    # 配合自建 go2rtc 的换票缓存补丁，把"进程启动 + 云端换票"挪出点击后的关键路径。
+    # 进程级预热：启动时把 go2rtc 子进程拉起来（不起流）。2026-11-28 加，
+    # 配合自建 go2rtc 的换票缓存补丁，把"进程启动 + 云端换票"挪出点击后的关键路径；
+    # 2026-12-02 起只走远程中继，预热只剩"起进程"这一件事（CameraService.warm）。
     warm = getattr(MainWindow, "_warm_camera_service", None)
     check("主窗口有进程级预热", callable(warm), True)
     src = inspect.getsource(MainWindow)
@@ -118,8 +115,8 @@ def main() -> None:
     if callable(warm):
         body = inspect.getsource(warm)
         check("只跑一次（先查标志）", body.index("_camera_warmed:") < body.index("Thread("), True)
-        check("设备表空时不置位", body.index("if not nodes:") < body.index("_camera_warmed = True"), True)
-        check("用 prepare()，不取流", "prepare(" in body and ".open(" not in body, True)
+        check("设备表空时不置位", body.index("if not self.store.devices:") < body.index("_camera_warmed = True"), True)
+        check("用 warm()，不取流", ".warm(" in body and ".open(" not in body, True)
 
     print(f"\n通过 {OK} 项，失败 {FAIL} 项")
     raise SystemExit(1 if FAIL else 0)

@@ -80,66 +80,8 @@ def is_camera(model: str, category: str = "") -> bool:
     return category == "camera" or "camera" in (model or "").lower()
 
 
-# 局域网可达性探测：这些摄像头在 UDP 32108 上应答 CS2 的 LAN search 包。
-# 实测同网段摄像头 8.9 ms 回包；不可达地址按超时处理。
-PROBE_PORT = 32108
-_PROBE_QUERY = b"\xf1\x30\x00\x00"  # LAN search
-_PROBE_REPLY = b"\xf1\x41"  # LAN search 的应答（PUNCH）
-#: 发几个包、每个等多久。3 个包 × 120 ms 最多容忍 2 次丢失，总预算 360 ms
-_PROBE_TRIES = 3
-_PROBE_GAP = 0.12
-
-
-def probe_local(
-    ip: str,
-    *,
-    port: int = PROBE_PORT,
-    tries: int = _PROBE_TRIES,
-    gap: float = _PROBE_GAP,
-) -> tuple[bool, float, str]:
-    """快速判断摄像头的局域网地址是否可达（发 CS2 发现包等应答）。
-
-    返回 ``(是否可达, 耗时 ms, 说明)``。只发 UDP 探测，不建立 P2P 会话、不占观看位，
-    因此可以放心在"取流前"跑；调用方负责放到后台线程。
-
-    容忍丢包：连发 ``tries`` 个包，任意一个拿到应答就算通；全部超时才判不可达，
-    最坏耗时 ``tries * gap``（默认 360 ms）。
-    """
-    started = time.perf_counter()
-    if not ip:
-        return False, 0.0, "无地址"
-    try:
-        addr = socket.gethostbyname(ip)
-    except OSError as exc:
-        return False, (time.perf_counter() - started) * 1000, f"地址解析失败：{exc}"
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    except OSError as exc:
-        return False, (time.perf_counter() - started) * 1000, f"建套接字失败：{exc}"
-    with sock:
-        for _ in range(tries):
-            try:
-                sock.sendto(_PROBE_QUERY, (addr, port))
-            except OSError as exc:
-                return False, (time.perf_counter() - started) * 1000, f"发送失败：{exc}"
-            deadline = time.monotonic() + gap
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                sock.settimeout(left)
-                try:
-                    data, _src = sock.recvfrom(64)
-                except TimeoutError:
-                    break
-                except OSError as exc:
-                    return False, (time.perf_counter() - started) * 1000, f"接收失败：{exc}"
-                if data.startswith(_PROBE_REPLY):
-                    elapsed = (time.perf_counter() - started) * 1000
-                    return True, elapsed, f"{len(data)} 字节应答"
-    elapsed = (time.perf_counter() - started) * 1000
-    return False, elapsed, f"{tries} 个包均无应答"
-
+# 2026-12-02 起**只走远程中继**：局域网直连那条路（探测 + 直连 URL + lan_first 回落）
+# 整条删掉了（用户定的）。``CameraSource.localip`` 只作为设备信息留着。
 
 def _exe_name() -> str:
     return "go2rtc.exe" if sys.platform == "win32" else "go2rtc"
@@ -358,8 +300,9 @@ def cleanup_stale() -> int | None:
 class CameraSource:
     """一台摄像头在 go2rtc 配置里的最小信息。
 
-    ``remote=True`` 时 ``host/port`` 指向本机的 relay 代理（``127.0.0.1:<本机端口>``），
-    ``localip`` 只作为设备信息保留、不再参与取流；局域网模式则完全沿用 ``localip``。
+    2026-12-02 起只剩远程中继一种通道：``host/port`` 指向本机的 relay 代理
+    （``127.0.0.1:<本机端口>``）。``localip`` 与 ``remote`` 作为设备信息 / 历史字段
+    留着（界面和排障脚本还在读），**不参与取流决定**。
     """
 
     did: str
@@ -367,7 +310,7 @@ class CameraSource:
     localip: str
     name: str = ""
     online: bool = True
-    remote: bool = False
+    remote: bool = True
     host: str = ""
     port: int = 0
 
@@ -388,13 +331,11 @@ class RecordSegment:
 
 
 def _same_source(old: CameraSource | None, new: CameraSource) -> bool:
-    """只看会影响取流地址的字段；改个显示名不该重启 go2rtc。"""
+    """只看会影响取流地址的字段；改个显示名 / 局域网地址不该重建生产者。"""
     return (
         old is not None
         and old.online == new.online
-        and old.remote == new.remote
         and old.model == new.model
-        and old.localip == new.localip
         and old.host == new.host
         and old.port == new.port
     )
@@ -451,13 +392,8 @@ class Go2rtcRuntime:
             raise CameraError("这台摄像头还没有登记到取流服务", "unknown_device")
         if not src.online:
             raise CameraError("设备离线，无法取流", "offline")
-        if src.remote:
-            if not src.host or not src.port:
-                raise CameraError("远程通道还没有准备好", "relay")
-        elif not src.localip:
-            raise CameraError(
-                "这台摄像头没有上报局域网地址（可能不在同一局域网），无法取流", "no_ip"
-            )
+        if not src.host or not src.port:
+            raise CameraError("远程通道还没有准备好", "relay")
         return f"rtsp://127.0.0.1:{self.rtsp_port}/{self.stream_name(did)}"
 
     @staticmethod
@@ -489,7 +425,7 @@ class Go2rtcRuntime:
         return {
             self.stream_name(src.did)
             for src in self._sources.values()
-            if src.online and (src.remote or src.localip)
+            if src.online
         }
 
     # -- 单流级增删（不重启进程）-----------------------------------------
@@ -705,17 +641,12 @@ class Go2rtcRuntime:
         # producer，点一下喇叭就得重新等 GOP。所以只有排障才用环境变量关：
         # `MIHOME_CAMERA_AUDIO=0`（音频疑似拖慢首帧 / 跨网带宽不够时）。
         audio = "" if audio_enabled() else "&audio=0"
-        if src.remote:
-            # 指向本机 relay 代理。必须显式 transport=udp：代理只搬 UDP，
-            # go2rtc 默认会先 UDP 再 TCP，TCP 那一轮只会白等。
-            return (
-                f"xiaomi://{self.user_id}:{self.region}@{src.host}:{src.port}"
-                f"?did={src.did}&model={src.model}&channel=0&subtype={subtype}"
-                f"{audio}&transport=udp"
-            )
+        # 只走本机 relay 代理。必须显式 transport=udp：代理只搬 UDP，
+        # go2rtc 默认会先 UDP 再 TCP，TCP 那一轮只会白等。
         return (
-            f"xiaomi://{self.user_id}:{self.region}@{src.localip}"
-            f"?did={src.did}&model={src.model}&channel=0&subtype={subtype}{audio}"
+            f"xiaomi://{self.user_id}:{self.region}@{src.host}:{src.port}"
+            f"?did={src.did}&model={src.model}&channel=0&subtype={subtype}"
+            f"{audio}&transport=udp"
         )
 
     def _write_config(self) -> Path:
@@ -735,13 +666,18 @@ class Go2rtcRuntime:
             f'  listen: "127.0.0.1:{self.rtsp_port}"',
             "xiaomi:",
             f'  "{self.user_id}": "{self.pass_token}"',
-            "streams:",
         ]
+        streams: list[str] = []
         for src in self._sources.values():
-            if not src.online or not (src.remote or src.localip):
+            if not src.online:
                 continue
-            lines.append(f'  "{self.stream_name(src.did)}":')
-            lines.append(f'    - "{self._stream_url(src)}"')
+            streams.append(f'  "{self.stream_name(src.did)}":')
+            streams.append(f'    - "{self._stream_url(src)}"')
+        if streams:
+            # 一条都没有时别写 `streams:`——YAML 里那是 null，go2rtc 会当成配置错误。
+            # 只预热进程（`prepare`）时就是这种情形，源靠后面 PUT 热加。
+            lines.append("streams:")
+            lines.extend(streams)
         cfg = self._workdir / "go2rtc.yaml"
         cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
         try:
@@ -958,7 +894,6 @@ class CameraService:
         client: Any,
         node: Any,
         *,
-        remote: bool = False,
         guard: Any = None,
         playback: tuple[int, int] | None = None,
     ) -> str:
@@ -970,34 +905,33 @@ class CameraService:
 
         ``playback=(段起点, 段时长)`` 让这一路直接以回放模式起流：流名和 RTSP 地址
         都不变，观看位也还是那一个（看回放时直播必然断）。
+
+        2026-12-02 起通道只有一条：**远程中继**。以前那个 ``remote=`` 参数连同内部
+        的局域网分支一起删了。
         """
         with self._lock:
             if guard is not None and not guard():
                 raise CameraError("取流已取消", "cancelled")
-            return self._open(client, node, remote=remote, playback=playback)
+            return self._open(client, node, playback=playback)
 
     def _open(
         self,
         client: Any,
         node: Any,
         *,
-        remote: bool = False,
         playback: tuple[int, int] | None = None,
     ) -> str:
         """确保 go2rtc 已带这台摄像头启动，返回本机 rtsp 地址。
 
-        ``remote=True`` 时先建立（或复用）relay 会话，把 go2rtc 的源指向本机代理；
-        否则走原来的局域网直连。局域网分支的 URL、启动顺序和错误文案保持不变。
+        先建立（或复用）relay 会话，把 go2rtc 的源指到本机代理；地址不走局域网。
         """
-        timing.mark("取流 open 开始", f"remote={remote}")
+        timing.mark("取流 open 开始", "远程中继")
         model = str(getattr(node, "model", "") or "")
         if not is_camera(model):
             raise CameraError("这不是摄像头", "not_camera")
         if not bool(getattr(node, "online", True)):
             raise CameraError("设备离线，无法取流", "offline")
         localip = str(getattr(node, "localip", "") or "")
-        if not remote and not localip:
-            raise CameraError("没有拿到这台摄像头的局域网地址，无法取流", "no_ip")
 
         binary = find_binary()
         if binary is None:
@@ -1016,31 +950,18 @@ class CameraService:
             cleanup_stale()
 
         did = str(getattr(node, "did", ""))
-        if remote:
-            session = self._ensure_relay(client, did)
-            timing.mark("relay 通道就绪", f"proxy=127.0.0.1:{session.port}")
-            src = CameraSource(
-                did=did,
-                model=model,
-                localip=localip,
-                name=str(getattr(node, "name", "") or ""),
-                online=True,
-                remote=True,
-                host="127.0.0.1",
-                port=session.port,
-            )
-        else:
-            # 转回局域网（或本来就是）：这台设备自己的远程会话没有必要继续占着。
-            # 只关它自己的——别的设备可能正走远程（监控页多路）。
-            self._close_relay(did)
-            timing.mark("局域网直连选定", localip)
-            src = CameraSource(
-                did=did,
-                model=model,
-                localip=localip,
-                name=str(getattr(node, "name", "") or ""),
-                online=True,
-            )
+        session = self._ensure_relay(client, did)
+        timing.mark("relay 通道就绪", f"proxy=127.0.0.1:{session.port}")
+        src = CameraSource(
+            did=did,
+            model=model,
+            localip=localip,
+            name=str(getattr(node, "name", "") or ""),
+            online=True,
+            remote=True,
+            host="127.0.0.1",
+            port=session.port,
+        )
 
         if self._runtime is None or not self._runtime.running or self._binary != binary:
             timing.mark("go2rtc 首次启动")
@@ -1074,26 +995,25 @@ class CameraService:
         timing.mark("RTSP 地址下发", url)
         return url
 
-    # -- 多路预置 --------------------------------------------------------
-    def prepare(self, client: Any, nodes: Sequence[Any]) -> int:
-        """把一批摄像头的**局域网源**一次性登记进 go2rtc（不取流），返回登记条数。
+    # -- 进程预热 --------------------------------------------------------
+    def warm(self, client: Any) -> bool:
+        """把 go2rtc 子进程提前拉起来（**只起进程，不登记任何源**）。
 
-        进页面时先把源铺好，之后每格只是 ``open()`` 拿地址（同源同址 → 命中
-        ``_same_source`` → 直接返回）。换源本身已经不需要重启进程了，见
-        ``Go2rtcRuntime.set_source``；这一步主要是省掉"点第一格时才发现要建流"
-        的那点延迟，顺便让监控页首格少一次 PUT。
+        2026-12-02 起只走远程中继，"预置源"这件事本身没有意义了：源的地址要现建
+        relay 才知道，给 N 台各建一条 relay 反而白占端口和云端会话。所以这里只剩
+        原来就有的两件好事——清掉上次崩溃留下的旧进程，把子进程和换票缓存暖起来。
 
-        预置是**零成本**的（2026-11-19 实测，官方构建）：配置里挂三个没被消费的
-        ``xiaomi://`` 源，``/api/streams`` 全是 ``consumers: null``、日志零
-        miss/dial 行——go2rtc 的 producer 按需拨号，不占观看位、不耗设备上行带宽。
+        为什么还值得做：2026-11-28 掐表，程序启动 3 s 后再开同一台摄像头，首帧
+        3.45 s；把 go2rtc 提前起来（并让它后台把云端换票做好）后 2.61 s。真正省的
+        是"进程启动 0.85 s + 换票 0.7 s"这两段。只做一次，失败不影响任何功能。
 
-        进程已经在跑时逐条热加，**不重启**：否则进页面这一下就会把详情页正在播的
-        画面掐断。保留不属于这批 did 的源（远程源、之前登记过的）。
+        返回 ``True`` = 进程在跑（新起的或原来就在），``False`` = 缺条件（没二进制 /
+        凭据不全）。
         """
         with self._lock:
             binary = find_binary()
             if binary is None:
-                return 0
+                return False
             if not self._cleaned_stale:
                 self._cleaned_stale = True
                 cleanup_stale()
@@ -1101,75 +1021,22 @@ class CameraService:
             user_id = str(auth.get("userId", "") or "")
             pass_token = str(auth.get("passToken", "") or "")
             if not user_id or not pass_token:
-                return 0
-
-            wanted: dict[str, CameraSource] = {}
-            for node in nodes:
-                did = str(getattr(node, "did", "") or "")
-                model = str(getattr(node, "model", "") or "")
-                localip = str(getattr(node, "localip", "") or "")
-                if not did or not is_camera(model) or not localip:
-                    continue
-                if not bool(getattr(node, "online", True)):
-                    continue
-                wanted[did] = CameraSource(
-                    did=did,
-                    model=model,
-                    localip=localip,
-                    name=str(getattr(node, "name", "") or ""),
-                    online=True,
-                )
-            if not wanted:
-                return 0
-
+                return False
             runtime = self._runtime
-            running = (
+            if (
                 runtime is not None
                 and runtime.running
                 and self._binary == binary
                 and runtime.user_id == user_id
                 and runtime.pass_token == pass_token
-            )
-            current = {s.did: s for s in runtime.sources} if running else {}
-            merged = {d: s for d, s in current.items() if d not in wanted}
-            todo: list[CameraSource] = []
-            for did, src in wanted.items():
-                old = current.get(did)
-                if old is not None and old.remote:
-                    # 这台正在走远程（relay 会话还在）：别把它改回局域网。换源要
-                    # 重建这一路的生产者，正播着的格子会断一下。
-                    merged[did] = old
-                    continue
-                merged[did] = src
-                if (
-                    old is None
-                    or not _same_source(old, src)
-                    or not runtime.has_stream(did)
-                ):
-                    todo.append(src)
-
-            if running:
-                # 单流级热加（PUT /api/streams，实测 3–5 ms），不重启进程：
-                # 监控页正在播的格子一个包都不掉。以前这里一次 restart 会把
-                # 所有消费者全掐断。
-                for src in todo:
-                    try:
-                        runtime.set_source(src)  # type: ignore[union-attr]
-                    except CameraError:
-                        continue  # 单条失败不影响别的路，播到它时会再试一次
-                timing.mark(
-                    "监控页预置取流源（热加）",
-                    f"{len(todo)} 条 / 共 {len(wanted)} 台",
-                )
-                return len(wanted)
-
-            sources = list(merged.values())
+            ):
+                return True
             self._stop_runtime()
             self._runtime = Go2rtcRuntime(binary, user_id, pass_token)
             self._binary = binary
-            self._runtime.start(sources)
-            timing.mark("监控页预置取流源", f"{len(wanted)} 台 / 配置共 {len(sources)}")
-            return len(wanted)
+            self._runtime.start([])
+            timing.mark("go2rtc 进程预热", "只起进程，不登记源")
+            return True
 
     # -- relay 会话 ------------------------------------------------------
     def _ensure_relay(self, client: Any, did: str) -> relay.RelaySession:
@@ -1367,47 +1234,21 @@ class CameraService:
         找流、再在源里挑 ``xiaomi://`` 前缀的地址（见补丁 ``apiRecords``）。流不在
         就直接回 ``unknown stream: cam_<did>``。而流很容易不在——
 
-        * 关掉详情页画面时会 ``playbacks().release()``，走远程的那台连 relay 一起关，
+        * 关掉详情页画面时会 ``playbacks().release()``，那会把 relay 一起关，
           ``CameraService.release`` 顺手把流删了（2026-11-29 的 60 s 卡顿修复）；
         * 刚点开回放窗口、详情页还没起过流，进程里根本没有这条流。
 
-        所以要按节点重建：优先局域网（``prepare`` 是零成本的预置），没有局域网
-        地址才走远程（会建 relay）。走远程还是局域网看它上次是什么——不能拿陈旧的
-        远程地址去 PUT，relay 一关那个端口就没人听了。
+        只有远程一条通道，所以"铺回去"就是走一次 ``open()``：复用或新建 relay，
+        再把这一路的直播源 PUT 进 go2rtc。没人在看，PUT 完 producer 也不会拨号。
         """
         did = str(getattr(node, "did", "") or "")
         if not did:
             raise CameraError("缺少设备 did", "unknown_device")
         rt = self._runtime
         with self._lock:
-            if rt is None or not rt.running:
-                # 进程没起来：prepare 会顺手拉起（找不到二进制 / 没局域网地址时返回 0）
-                if self.prepare(client, [node]):
-                    return
-                self.open(client, node, remote=True)
-                return
-            if rt.has_stream(did) and not rt.is_playback(did):
+            if rt is not None and rt.running and rt.has_stream(did) and not rt.is_playback(did):
                 return  # 已经在，而且是直播源：读索引直接可用
-            old = next((s for s in rt.sources if s.did == did), None)
-            if old is not None:
-                # 登记过（现在被删了 / 被换成回放源）：按它原来的通道重建
-                self.open(client, node, remote=old.remote)
-                return
-            if self.prepare(client, [node]) and rt.has_stream(did):
-                return
-            self.open(client, node, remote=True)
-
-    def lane(self, did: str) -> bool:
-        """这一路现在走的是远程中继吗（``True`` = 远程）。
-
-        回放的 ``open(playback=...)`` 必须跟直播走同一条通道：拿局域网地址去起一段
-        远程设备的回放，只会等到超时。窗口在开段前问一次这里，别自己猜。
-        """
-        rt = self._runtime
-        if rt is None:
-            return False
-        src = next((s for s in rt.sources if s.did == did), None)
-        return bool(getattr(src, "remote", False)) if src is not None else False
+            self.open(client, node)
 
     def records(self, did: str) -> list[RecordSegment]:
         """读这台设备的存储卡录像索引（一次读全，实测 0.75 秒 / 覆盖 5.9 天）。
@@ -1473,7 +1314,6 @@ def _shutdown_all() -> None:
 atexit.register(_shutdown_all)
 
 __all__ = [
-    "PROBE_PORT",
     "PTZ_DOWN",
     "PTZ_LEFT",
     "PTZ_OPS",
@@ -1486,7 +1326,6 @@ __all__ = [
     "find_binary",
     "is_camera",
     "missing_binary_hint",
-    "probe_local",
     "program_dirs",
     "shared",
 ]

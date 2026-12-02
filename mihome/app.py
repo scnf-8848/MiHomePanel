@@ -138,7 +138,7 @@ def self_check() -> int:
     return 0 if ok else 1
 
 
-def probe_camera(*, rounds: int = 1, lane: str = "", timeout: float = 25.0) -> int:
+def probe_camera(*, rounds: int = 1, timeout: float = 25.0) -> int:
     """真机冒烟：起界面 → 进摄像头详情页 → **点一次播放** → 量首帧。
 
     和 ``--self-check`` 互补。自检只回答"能起进程、能解 HEVC"，那两件事在**没有
@@ -219,10 +219,8 @@ def probe_camera(*, rounds: int = 1, lane: str = "", timeout: float = 25.0) -> i
             say(f"[FAIL] {len(devices)} 台设备里没有在线摄像头")
             return _finish(lines, ok=False, report=report)
 
-        if lane:
-            window.store.prefs.camera_network = lane  # 只改内存，不动用户设置
         say(f"摄像头：{cam.name}（{cam.node.model}）localip={getattr(cam.node, 'localip', '')}")
-        say(f"通道偏好：{window.store.camera_network}  轮数：{rounds}")
+        say(f"通道：远程中继（固定）  轮数：{rounds}")
 
         from .ui.detail import DetailDialog
 
@@ -539,11 +537,9 @@ def main() -> int:
         parser = argparse.ArgumentParser(prog="MiHomePanel --probe-camera")
         parser.add_argument("--probe-camera", action="store_true")
         parser.add_argument("--rounds", type=int, default=1, help="跑几次（每次真冷启动）")
-        parser.add_argument("--lane", choices=["", "lan", "remote"], default="",
-                            help="临时覆盖取流通道；默认用设置里的值")
         parser.add_argument("--timeout", type=float, default=25.0, help="单轮等首帧上限")
         ns = parser.parse_args(args)
-        return probe_camera(rounds=ns.rounds, lane=ns.lane, timeout=ns.timeout)
+        return probe_camera(rounds=ns.rounds, timeout=ns.timeout)
 
     # 桌面快捷方式（``--scene <sid> --home <hid>``）。参数在 GUI 起来之前就解析：
     # 不合法时直接退出，不去建窗口——用户点的是"执行一个场景"，不是"打开程序"。

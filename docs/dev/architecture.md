@@ -57,7 +57,7 @@
 | 设备事件 | `/miotspec/event/get` | 每个 `(did, siid, eiid)` 的**最近一次**发生 + `updateTime` + 参数；body 必须 `{"params":[…]}` |
 | 中枢虚拟事件 | 同 `prop/action`：`siid 4 / aiid 1` | 发一个名字就能触发米家里监听它的自动化；`siid 4 / eiid 1` 是它"发生"的事件 |
 | 产品图 | `/v2/productconfig/get_icon` | 302 跳转到 CDN，168×168 透明底 |
-| 摄像头画面 | 本机 `go2rtc` + `xiaomi://` 源 | 局域网直连；跨网时前面多一层 `core/relay.py` 代理，见下节 |
+| 摄像头画面 | 本机 `go2rtc` + `xiaomi://` 源 | **只走云端中继**；`core/relay.py` 把中继会话伪装成本机 UDP 设备交给 go2rtc，局域网直连 2026-12-02 已整条删除，见下节 |
 
 **后三行是 2026-11-10 的调研成果**（自动化 / 事件 / 虚拟事件，完整实测见
 `docs/reference/mijia-automation-events.md`）。要点：米家 App 的自动化在账号里存着，
@@ -118,8 +118,9 @@ payload 结构另存于 `docs/reference/mijia-mqtt-push.md`（正在整理）。
 > 见「写入确认」）。常态始终是 3 秒 / 15 秒。
 
 **还有一条"技术上存在但我们不做"的路：局域网 miIO 订阅。** 云端设备列表里每台设备都带
-32 位 `token` 和 `localip`（`tree.DeviceNode.token` / `localip` 已经在用了，摄像头取流就是
-按 localip 直连），miIO 的 UDP 54321 上报是设备主动推，局域网内几十毫秒、不占云端额度。
+32 位 `token` 和 `localip`（`tree.DeviceNode.token` / `localip` 还留着，但摄像头取流
+2026-12-02 起已改成只走云端中继，`localip` 现在只是设备信息），miIO 的 UDP 54321 上报是
+设备主动推，局域网内几十毫秒、不占云端额度。
 **2026-11-10 用户决定明确排除**：它要求按品类 / 型号各写一套本地会话（握手、token 校验、
 上报解析），而设备库是"每台设备一套"的，这个程序一旦装到别人家里，绝大多数型号都没有对应
 实现，等于把"通用客户端"降级成"作者自己那几台设备的客户端"——收益（秒内响应）远小于代价
@@ -571,7 +572,7 @@ scripts/
   probe_camera_split.py 端到端（真机）：CameraView 首帧 + 点喇叭后旁路出声的时刻，顺带证明画面没重连
   measure_camera_startup.py 首帧计时：把 5–7 秒拆成进程启动 / 云端换票 / 握手 / 等 IDR / 解码
   measure_camera_coldstart.py 冷启动首帧对比：--binary 指到不同 go2rtc 构建（官方 5.3 s / 补丁版 2.2 s）
-  measure_app_play.py 走真实详情页点播放计时，--lane lan/remote/keep 分通道对照（局域网 2.1 s / 中继 4.2 s）
+  measure_app_play.py 走真实详情页点播放计时（只走远程后没有通道可对照，`--lane` 已删；历史值：局域网 2.1 s / 中继 4.2 s）
 ```
 
 ## 开发环境与依赖

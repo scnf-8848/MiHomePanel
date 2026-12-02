@@ -115,7 +115,9 @@
 - 设置页「取流方式」下拉与「摄像头预热」开关删除，设备页只留一张说明卡；
   `camera_preheat` 字段从 prefs v22 起彻底移除；取流通道固定**远程优先、失败退回
   局域网**（`CAMERA_NETWORK_DEFAULT = remote_first`，对方口径），底层字段保留给
-  `measure_app_play.py` 覆盖做通道对比。
+  `measure_app_play.py` 覆盖做通道对比。**（2026-12-02 再改：局域网整条删除，`camera_network`
+  字段 prefs v23 移除、`--lane` 参数也没了，只剩远程中继一条路——见 `TODO.md`「只走远程
+  中继」，本文后续提到"局域网档"的地方都只是历史对照。）**
 - 验证 `scripts/verify_camera_autoplay.py`（15 项路由 + 偏好断言）。**效果由用户真机
   对比，助手未掐表**；本段只记实现，不预判提速幅度。
 
@@ -202,7 +204,7 @@
   我方必经 go2rtc 子进程 → `xiaomi://` producer 拨号 → 本地 RTSP → QMediaPlayer
   缓冲四层，日志里 relay + RTSP + dial + 元数据就占了 2.5 s。
   `CAMERA_NETWORK_DEFAULT=remote_first` 实测确实走远程（日志"通道=远程中继"），
-  排除了"其实走了局域网导致慢"的可能。
+  排除了"其实走了局域网导致慢"的可能。**（12-02 起没有别的通道可走，这一条不再是变量。）**
 - **要再追平只有改链路层**：把 go2rtc 的 xiaomi producer 前置拨号（登录态时就建好
   producer、保持关键帧缓冲），或去掉本地 RTSP 一层直接把 TS 喂播放器。两者都是
   协议/播放栈改造，**不是参数能补的**，本轮不做，留待用户拍板。

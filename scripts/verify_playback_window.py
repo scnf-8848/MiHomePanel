@@ -82,8 +82,8 @@ class FakeService:
         self.calls.append(("records", did))
         return list(self._records)
 
-    def open(self, client, node, *, remote=False, playback=None, guard=None):
-        self.calls.append(("open", playback, remote))
+    def open(self, client, node, *, playback=None, guard=None):
+        self.calls.append(("open", playback))
         return "rtsp://127.0.0.1:8554/cam_111"
 
     def jump_playback(self, did, start, duration):
@@ -157,12 +157,6 @@ def main() -> int:
                 str(opened),
             )
             check("地址交给播放器", bool(played), str(played))
-            # 通道要跟直播一致，不然远程设备会拿一个局域网地址去起回放（必然超时）
-            check(
-                "起段沿用直播通道",
-                bool(opened) and opened[0][2] is False,
-                str(opened),
-            )
 
             if len(seg_items) > 1:
                 win._on_item_clicked(seg_items[1], 0)

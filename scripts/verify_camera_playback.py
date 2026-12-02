@@ -60,7 +60,15 @@ def new_runtime() -> Go2rtcRuntime:
 
 def main() -> int:
     rt = new_runtime()
-    lan = CameraSource(did="111", model="chuangmi.camera.069a01", localip="192.0.2.9")
+    # 2026-12-02 起只走远程中继：源一律带 relay 的 host/port
+    lan = CameraSource(
+        did="111",
+        model="chuangmi.camera.069a01",
+        localip="192.0.2.9",
+        remote=True,
+        host="127.0.0.1",
+        port=32000,
+    )
     remote = CameraSource(
         did="222",
         model="chuangmi.camera.069a01",
@@ -72,12 +80,13 @@ def main() -> int:
 
     # 1. URL 拼接
     url = rt._playback_url(lan, 1796212649, 60)
-    check("lan scheme", url.startswith("xiaomipvr://"), url)
-    check("lan did", "did=111" in url, url)
-    check("lan start", "start=1796212649" in url, url)
-    check("lan duration", "duration=60" in url, url)
-    check("lan 单问号", url.count("?") == 1, url)
-    check("lan 不带 xiaomi://", "xiaomi://" not in url, url)
+    check("回放 scheme", url.startswith("xiaomipvr://"), url)
+    check("did", "did=111" in url, url)
+    check("start", "start=1796212649" in url, url)
+    check("duration", "duration=60" in url, url)
+    check("单问号", url.count("?") == 1, url)
+    check("不带 xiaomi://", "xiaomi://" not in url, url)
+    check("指向 relay 端口", "@127.0.0.1:32000" in url, url)
 
     rurl = rt._playback_url(remote, 1796212649, 30)
     check("remote host", "127.0.0.1:32110" in rurl, rurl)
@@ -228,41 +237,27 @@ def main() -> int:
     rt5._api = lambda method, **params: 200  # type: ignore[method-assign]
     svc5._runtime = rt5
     steps: list[tuple] = []
-    svc5.prepare = lambda client, nodes: steps.append(("prepare",)) or 1  # type: ignore[method-assign]
     svc5.open = (  # type: ignore[method-assign]
-        lambda client, node, *, remote=False, playback=None, guard=None:
-        steps.append(("open", remote, playback)) or "rtsp://127.0.0.1:8554/cam_111"
+        lambda client, node, *, playback=None, guard=None:
+        steps.append(("open", playback)) or "rtsp://127.0.0.1:8554/cam_111"
     )
 
     rt5._live.add("cam_111")
     svc5.prepare_index(None, FakeNode())
     check("流已在就什么都不动", steps == [], str(steps))
 
-    rt5._live.discard("cam_111")
     rt5._sources["111"] = lan
+    rt5._live.discard("cam_111")
     steps.clear()
     svc5.prepare_index(None, FakeNode())
-    check("流被删了就按局域网重铺", steps == [("open", False, None)], str(steps))
-
-    # 远程那台：不能拿陈旧的 127.0.0.1 端口去 PUT（relay 已经关了），要重新建
-    rt5._sources["111"] = CameraSource(
-        did="111",
-        model="chuangmi.camera.069a01",
-        localip="192.0.2.9",
-        remote=True,
-        host="127.0.0.1",
-        port=32110,
-    )
-    steps.clear()
-    svc5.prepare_index(None, FakeNode())
-    check("远程设备按远程重铺", steps == [("open", True, None)], str(steps))
+    check("流被删了就重铺一次", steps == [("open", None)], str(steps))
 
     # 正在放回放时重读列表：源是 xiaomipvr，得先换回直播源
     rt5._live.add("cam_111")
     rt5._pvr.add("cam_111")
     steps.clear()
     svc5.prepare_index(None, FakeNode())
-    check("回放源换回直播源", steps == [("open", True, None)], str(steps))
+    check("回放源换回直播源", steps == [("open", None)], str(steps))
 
     rt5._pvr.discard("cam_111")
     rt5._live.discard("cam_111")

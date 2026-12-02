@@ -120,7 +120,7 @@
 - **外观**：背景色（纯色 / 渐变两组合集）、浅色 / 深色模式、顶部家庭导航栏的样式。
 - **排序**：两棵树——「家庭 → 房间」与「家庭 → 快捷场景」；设备顺序由首页拖动负责。
 - **隐藏**：同样两棵树，开关打开 = 显示、关闭 = 收起；家庭 / 房间那一层的开关是整组批量。
-- **设备**：部分类型设备的可选特性，目前只有摄像头取流方式：局域网优先 / 远程优先 / 仅远程。
+- **设备**：一张说明卡——摄像头**只走云端中继**（局域网直连已取消，没有开关）。
 - **账号**：登录状态、账号、凭据文件位置、退出登录，以及「全部重置」（清掉所有设备的本地样式 / 隐藏 / 顺序，不动云端与账号）。
 - **常规**：开机自启、开机自启时最小化到托盘（只作用于开机自启那一次）、启动时恢复上次退出页面、启动时开启桌面挂件、关窗行为（最小化到托盘 / 退出程序；没有托盘时收进挂件，挂件也没开则退出）。
 - **关于**：版本、许可、源码与反馈地址、第三方组件与致谢。
@@ -243,7 +243,7 @@ docs            UI 规范与开发文档
 
 | 项目 | 许可证 | 具体贡献 | 状态 |
 |---|---|---|---|
-| [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) | MIT | **实际采用的取流组件**：可选外部进程，把 P2P/CS2 码流转成本机 RTSP；程序只消费 `rtsp://127.0.0.1:<port>/cam_<did>`。由 `scripts/install_go2rtc.py` 下载官方构建，或 `scripts/build_go2rtc.py` 按 `scripts/patches/` 里两个补丁（`go2rtc-keyframe.patch` 12 行开播、`go2rtc-ptz.patch` 云台接口）**自行编译到 `<data>/go2rtc/`**，**不随仓库分发**（打包时可随程序目录附带，需一并附上其许可声明） | `已依赖` |
+| [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) | MIT | **实际采用的取流组件**：可选外部进程，把 P2P/CS2 码流转成本机 RTSP；程序只消费 `rtsp://127.0.0.1:<port>/cam_<did>`。由 `scripts/install_go2rtc.py` 下载官方构建，或 `scripts/build_go2rtc.py` 按 `scripts/patches/` 里四个补丁（`go2rtc-keyframe.patch` 12 行开播、`go2rtc-ptz.patch` 云台接口、`go2rtc-vendor-cache.patch` 换票缓存、`go2rtc-playback.patch` 录像索引 / 跨段热跳）**自行编译到 `<data>/go2rtc/`**，**不随仓库分发**（打包时可随程序目录附带，需一并附上其许可声明） | `已依赖` |
 | [Reign9201/mihome-mac](https://github.com/Reign9201/mihome-mac) | GPL-3.0 | 协议蓝本：`core/src/` 的 X25519→ChaCha20、PPPP 帧、relay 状态机、MISS 认证与取流，以及 `docs/04`、`docs/06` 里的字节序和坑；**`chuangmi.camera.069a01` 由该项目真机验证出画**。本次只借判断、没有移植代码 | `仅参考` |
 | [DHJ999/mi-home](https://github.com/DHJ999/mi-home) | 注意：应用层**无开源许可**（GitHub 标 MIT 是误判，仓库只有 `LICENSE-go2rtc.txt`） | 只借接口约定、不抄码：`app/go2rtc.mjs` 的 `xiaomi://` 流源、`/api/streams`、`/api/xiaomi/recordings` 回放参数，以及云台按住连转、回放时间轴的交互 | `仅参考` |
 | [Songmanual/MijiaDeck](https://github.com/Songmanual/MijiaDeck) | GPL-3.0 | 同源 Python/PySide6 的 `camera_preview.py` / `camera_access.py` 集成形态；它的请求写法补上了我们缺的 `app_pubkey`，P2P 授权接口因此打通 | `仅参考` |

@@ -90,29 +90,22 @@ def test_prefs() -> None:
 def test_stream_url() -> None:
     print("\n-- 取流参数 --")
     rt = camera.Go2rtcRuntime(Path("go2rtc.exe"), "uid", "token")
-    local = camera.CameraSource(did="1001", model="chuangmi.camera.069a01",
-                                localip="192.0.2.25")
+    # 2026-12-02 起只走远程中继：源必须带 relay 的 host/port，device ip 不再参与取流
     remote = camera.CameraSource(did="1001", model="chuangmi.camera.069a01",
                                  localip="192.0.2.25", remote=True,
                                  host="127.0.0.1", port=41234)
 
     os.environ.pop("MIHOME_CAMERA_AUDIO", None)
-    url = rt._stream_url(local)
-    check_true("局域网默认不要 audio 参数（= 开）", "audio=" not in url, url)
-    check_true("局域网地址还是 device ip", "@192.0.2.25" in url, "")
-    check_true("默认带 subtype", "subtype=0" in url, "")
-
     url = rt._stream_url(remote)
-    check_true("跨网不再写死 audio=0", "audio=0" not in url, url)
-    check_true("跨网仍显式 transport=udp", url.endswith("&transport=udp"), url)
-    check_true("跨网指向 relay 端口", "@127.0.0.1:41234" in url, "")
+    check_true("默认不要 audio 参数（= 开）", "audio=" not in url, url)
+    check_true("永远指向 relay 端口", "@127.0.0.1:41234" in url, url)
+    check_true("不带 device ip", "192.0.2.25" not in url, url)
+    check_true("默认带 subtype", "subtype=0" in url, "")
+    check_true("显式 transport=udp", url.endswith("&transport=udp"), url)
 
     os.environ["MIHOME_CAMERA_AUDIO"] = "0"
     try:
-        check("环境变量关掉局域网音轨",
-              "&audio=0" in rt._stream_url(local), True)
-        check("环境变量关掉跨网音轨",
-              "&audio=0" in rt._stream_url(remote), True)
+        check("环境变量能关掉音轨", "&audio=0" in rt._stream_url(remote), True)
         check("关掉时 audio_enabled 为假", camera.audio_enabled(), False)
     finally:
         os.environ.pop("MIHOME_CAMERA_AUDIO", None)
@@ -120,7 +113,7 @@ def test_stream_url() -> None:
 
     os.environ["MIHOME_CAMERA_SUBTYPE"] = "sd"
     try:
-        check("子码流仍然生效", "subtype=sd" in rt._stream_url(local), True)
+        check("子码流仍然生效", "subtype=sd" in rt._stream_url(remote), True)
     finally:
         os.environ.pop("MIHOME_CAMERA_SUBTYPE", None)
 

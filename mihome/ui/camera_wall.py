@@ -11,9 +11,8 @@
   ``CameraService.open(guard=...)`` 会在拿到锁之后重新确认任务是否还有效，
   旧任务不会把详情页刚接管的 relay 改走。
 
-取流链路（探测 / 局域网优先回落 / 远程优先 / 仅远程 / 9 秒看门狗）与详情页
-保持同一套判断，只是没有详情页的日志打点和预热——墙面不预热，避免看不见的
-卡片偷偷占位。
+取流链路（只走远程中继 + 9 秒看门狗）与详情页保持同一套判断，只是没有详情页
+的日志打点。**墙面不预热**，避免看不见的卡片偷偷占住中继。
 """
 
 from __future__ import annotations
@@ -25,14 +24,13 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QTimer
 
-from ..core.camera import CameraError, probe_local
+from ..core.camera import CameraError
 from ..core.camera import shared as camera_service
 from ..core.store import Store
 from .camera_card import CameraCard
 from .camera_view import CameraView, playbacks
 
-#: 局域网优先时，首帧前明确失败就不在同一个地址上重连，交给外层切远程
-#: 与详情页一致：没报错但 9 秒没出帧也换一次通道
+#: 没报错但 9 秒没出帧：停掉并显示错误，等用户点重试
 WATCHDOG_SECONDS = 9.0
 
 #: 任务在取址途中被丢弃（切卡 / 进详情）。不是给用户看的错误，
@@ -46,10 +44,8 @@ class WallCameraController(QObject):
         self._store = store
         self._active: CameraCard | None = None
         self._token = 0
-        self._remote = False
-        self._fallback = False
-        self._probe_failed = False
-        self._probe: tuple[bool, float, str] | None = None
+        #: 2026-12-02 起只有远程中继一条通道，这里恒为 True（会话登记要用）
+        self._remote = True
         self._url = ""
         self._live = False
         self._started = 0.0
@@ -57,10 +53,8 @@ class WallCameraController(QObject):
 
         self._job_token = 0
         self._busy = False
-        self._pending: tuple[int, CameraCard, bool, bool] | None = None
-        self._results: queue.SimpleQueue[
-            tuple[int, str, str, str, bool, tuple[bool, float, str] | None]
-        ] = queue.SimpleQueue()
+        self._pending: tuple[int, CameraCard] | None = None
+        self._results: queue.SimpleQueue[tuple[int, str, str, str]] = queue.SimpleQueue()
 
         self._poll = QTimer(self)
         self._poll.setInterval(80)
@@ -85,16 +79,13 @@ class WallCameraController(QObject):
         self.stop_active("切换播放")
         self._active = card
         self._token += 1
-        self._remote = self._remote_wanted()
-        self._fallback = False
-        self._probe_failed = False
-        self._probe = None
+        self._remote = True
         self._url = ""
         self._live = False
         self._started = time.monotonic()
         self._error_at = 0.0
         self._watchdog.start()
-        self._spawn(self._token, card, self._remote, allow_remote=True)
+        self._spawn(self._token, card)
 
     def stop_active(self, reason: str = "") -> None:
         """停掉当前会话并归还观看位；重复调用是安全的。"""
@@ -168,37 +159,15 @@ class WallCameraController(QObject):
         self._started = time.monotonic()
         self._error_at = 0.0
 
-    # -- 通道选择（与详情页同一套判断，不写计时日志）---------------------
-    def _pref(self) -> str:
-        return str(self._store.camera_network or "")
-
-    def _remote_wanted(self) -> bool:
-        pref = self._pref()
-        if pref == "remote_only":
-            return True
-        if pref == "remote_first":
-            return not self._fallback
-        if self._fallback:
-            return True
-        if self._probe_failed:
-            return True
-        card = self._active
-        if card is None:
-            return False
-        st = self._store.devices.get(card.state.did, card.state)
-        return not str(getattr(st.node, "localip", "") or "")
-
     # -- 后台取址 ---------------------------------------------------------
     def _alive(self, token: int) -> bool:
         return token == self._token and self._active is not None
 
-    def _spawn(
-        self, token: int, card: CameraCard, remote: bool, *, allow_remote: bool
-    ) -> None:
+    def _spawn(self, token: int, card: CameraCard) -> None:
         if self._busy:
             # 上一路还在 open（可能正卡在 relay 握手）：串行执行，别让两条
             # 会话同时改 go2rtc 的源
-            self._pending = (token, card, remote, allow_remote)
+            self._pending = (token, card)
             return
         st = self._store.devices.get(card.state.did, card.state)
         self._busy = True
@@ -206,51 +175,34 @@ class WallCameraController(QObject):
         self._poll.start()
         threading.Thread(
             target=self._work,
-            args=(token, self._store.client, st.node, st.did, remote, allow_remote),
+            args=(token, self._store.client, st.node, st.did),
             daemon=True,
         ).start()
 
-    def _work(
-        self,
-        token: int,
-        client: Any,
-        node: Any,
-        did: str,
-        remote: bool,
-        allow_remote: bool,
-    ) -> None:
-        probe: tuple[bool, float, str] | None = None
-        localip = str(getattr(node, "localip", "") or "")
-        if not remote and localip:
-            probe = probe_local(localip)
-            if not probe[0]:
-                if not allow_remote:
-                    self._results.put((token, did, "", "局域网不可达", remote, probe))
-                    return
-                remote = True
+    def _work(self, token: int, client: Any, node: Any, did: str) -> None:
         if not self._alive(token):
-            # 探测期间被切卡 / 进详情：也要回一条结果，否则 ``_busy`` 永远
+            # 还没开始就被切卡 / 进详情：也要回一条结果，否则 ``_busy`` 永远
             # 挂着，被挂起的下一路（``_pending``）就再也起不来。
-            self._results.put((token, did, "", _CANCELLED, remote, probe))
+            self._results.put((token, did, "", _CANCELLED))
             return
         try:
             url = camera_service().open(
-                client, node, remote=remote, guard=lambda: self._alive(token)
+                client, node, guard=lambda: self._alive(token)
             )
         except CameraError as exc:
             if exc.kind == "cancelled":
-                self._results.put((token, did, "", _CANCELLED, remote, probe))
+                self._results.put((token, did, "", _CANCELLED))
                 return
-            self._results.put((token, did, "", str(exc), remote, probe))
+            self._results.put((token, did, "", str(exc)))
         except Exception as exc:  # noqa: BLE001 - 外部进程 + 网络，兜底别让墙崩掉
-            self._results.put((token, did, "", f"取流失败：{exc}", remote, probe))
+            self._results.put((token, did, "", f"取流失败：{exc}"))
         else:
-            self._results.put((token, did, url, "", remote, probe))
+            self._results.put((token, did, url, ""))
 
     def _collect(self) -> None:
         while True:
             try:
-                token, did, url, error, remote, probe = self._results.get_nowait()
+                token, did, url, error = self._results.get_nowait()
             except queue.Empty:
                 break
             if token == self._job_token:
@@ -268,17 +220,7 @@ class WallCameraController(QObject):
             if error == _CANCELLED:
                 self._start_pending()
                 continue
-            if probe is not None:
-                self._probe = probe
-                self._probe_failed = not probe[0]
             if not url:
-                if (
-                    probe is not None
-                    and not probe[0]
-                    and self._try_switch("可达性探测不通")
-                ):
-                    self._start_pending()
-                    continue
                 self._live = False
                 self._url = ""
                 card.show_error(error)
@@ -286,7 +228,7 @@ class WallCameraController(QObject):
                 continue
             view = card.view
             if view is None or not playbacks().claim(
-                view, card.state.did, url, remote, "wall"
+                view, card.state.did, url, True, "wall"
             ):
                 # 详情页 / 独立窗口已经握着另一路：墙上这一路不能开第二路
                 self._live = False
@@ -297,14 +239,11 @@ class WallCameraController(QObject):
                     view.show_error("另一路摄像头正在播放，先把它停掉")
                 self._start_pending()
                 continue
-            self._remote = remote
+            self._remote = True
             self._url = url
             self._live = True
             self._started = time.monotonic()
             self._watchdog.start()
-            card.view and card.view.set_immediate_fallback(
-                self._pref() == "lan_first" and not remote
-            )
             card.play_video(url)
             self._start_pending()
 
@@ -315,9 +254,9 @@ class WallCameraController(QObject):
             if not self._busy:
                 self._poll.stop()
             return
-        token, card, remote, allow_remote = pending
+        token, card = pending
         if self._alive(token):
-            self._spawn(token, card, remote, allow_remote=allow_remote)
+            self._spawn(token, card)
 
     # -- 播放器状态 / 看门狗 ---------------------------------------------
     def on_view_state(self, card: CameraCard, state: str) -> None:
@@ -330,7 +269,6 @@ class WallCameraController(QObject):
         if state == CameraView.ERROR:
             self._url = ""
             self._error_at = time.monotonic()
-            self._try_switch("播放器报错")
 
     def _watch(self) -> None:
         if not self._live:
@@ -339,41 +277,10 @@ class WallCameraController(QObject):
         if time.monotonic() - self._started < WATCHDOG_SECONDS:
             return
         self._watchdog.stop()
-        self._try_switch("9 秒看门狗：无报错但没出帧")
-
-    def _try_switch(self, reason: str = "") -> bool:
-        """只换一次通道；``remote_only`` 从不自动换。"""
-        if self._fallback or self._busy:
-            return False
-        pref = self._pref()
-        if pref == "remote_only":
-            return False
-        card = self._active
-        if card is None:
-            return False
-        st = self._store.devices.get(card.state.did, card.state)
-        if self._remote:
-            if pref != "remote_first":
-                return False
-            if not str(getattr(st.node, "localip", "") or ""):
-                return False
-            target_remote = False
-        else:
-            target_remote = True
-        self._fallback = True
-        if not target_remote:
-            self._probe_failed = False
-        self._url = ""
         self._live = False
-        self._started = time.monotonic()
-        if target_remote:
-            card.show_progress("局域网直连不可用", "正在尝试远程中继…")
-        else:
-            card.show_progress("远程中继不可用", "正在尝试局域网直连…")
-        self._token += 1
-        self._watchdog.start()
-        self._spawn(self._token, card, target_remote, allow_remote=target_remote)
-        return True
+        card = self._active
+        if card is not None:
+            card.show_error("9 秒内没有画面，点重试再试一次")
 
 
 __all__ = ["WallCameraController", "WATCHDOG_SECONDS"]

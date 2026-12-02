@@ -67,7 +67,7 @@ def main() -> int:
     view.resize(480, 270)
     view.show()
 
-    url = svc.open(client, node, remote=False)
+    url = svc.open(client, node)
     view.play(url)
     t = time.perf_counter()
     while time.perf_counter() - t < 45 and view.state != CameraView.PLAYING:

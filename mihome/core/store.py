@@ -614,14 +614,6 @@ class Store:
     def home_active_style(self) -> str:
         return self.prefs.home_active_style
 
-    # -- 摄像头取流方式 --------------------------------------------------
-    @property
-    def camera_network(self) -> str:
-        return self.prefs.camera_network
-
-    def set_camera_network(self, value: str) -> bool:
-        return self.prefs.set_camera_network(value)
-
     def set_home_layout(self, placement: str = "", style: str = "") -> None:
         """改的是"怎么显示"，不是"什么顺序"——设定顺序始终留在 ``prefs.home_order``。"""
         changed = False

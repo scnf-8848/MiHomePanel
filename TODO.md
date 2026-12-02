@@ -113,6 +113,27 @@
 
 ## 最近完成（2026-11-15 ~ 12-02）
 
+- **只走远程中继：局域网直连整条删除（2026-12-02 用户要求）**：用户原话"不要走局域网，
+  直接把摄像头的局域网部分删掉，只走远程"，并在选项里选了**彻底删掉**（不是"只强制走远程、
+  保留代码"）。删掉的东西：`core/camera.py` 的 `PROBE_PORT` / `_PROBE_QUERY` / `_PROBE_REPLY`
+  / `probe_local()` 与全部局域网 URL 分支（`_stream_url()` 现在永远返回 relay 地址 +
+  `&transport=udp`）、`open()`/`_open()` 的 `remote` 参数、`prepare()`（换成 `warm(client)`：
+  只起子进程、一条源都不登记）；`ui/detail.py` / `ui/camera_wall.py` / `ui/monitor_page.py`
+  的通道切换与探测（`_try_channel_switch` / `_try_switch` / `_cam_probe*` / 9 秒超时后的
+  自动换道）、监控页的预热（`prepare_streams` / `prefetch_urls` / `_urls` / `_prefetch*`）；
+  `ui/camera_view.py` 的 `lan_first_fallback` 字段与 `set_immediate_fallback()`；
+  `prefs.camera_network`（**v22 → v23**，老文件残留键忽略、不写回）、`store` 的 property 与
+  setter、`app.py` 的 `--lane` 参数。设置页「设备」那张说明卡改成「只走远程中继（局域网
+  直连已取消）」。
+  **代价**：首帧从局域网 3–5 秒变成远程 6–10 秒（中继握手 2–4 秒是无应答 UDP 分阶段握手，
+  之后还要等一个 GOP），`camera.md`「已知边界」已如实写。**收益**：一条链路就没有"这台该走
+  哪条"的判断，探测误判（设备回了局域网 IP 但端口不通）不会再变成首帧超时，代码和验证
+  脚本都短了一截。
+  门禁：全套 **72 个 verify 0 失败**（`verify_camera_playback` 41 项、`verify_playback_window`
+  18 项、`verify_camera_release` 整份重写），ruff `F,E9` 干净。
+  → `docs/dev/camera.md`「已知边界 / 多路同屏 / 监控页预热 / 回放铺源」、
+  `docs/dev/ui.md`「分页边界」、`docs/dev/architecture.md`、`README.md`「设置 → 设备」
+
 - **回放读索引前先把流铺回去（2026-12-02 真机反馈）**：现象从 `timed out` 变成了
   `unknown stream: cam_<did>`。根因是上一轮"让出直播"的副作用——`playbacks().release()`
   走远程时会连 relay 一起关，`CameraService.release()` 顺手把这条流从 go2rtc 删掉；
@@ -132,6 +153,9 @@
   `verify_playback_window` 17→19 项），ruff F,E9 干净。本机起真实例验过：未登记时回
   `unknown stream`，PUT 一条 `xiaomi://` 之后同一个请求换成了云端的 `401`（说明流查找
   这一步过了）。
+  （**2026-12-02 当晚再改**：局域网删掉后"按上次走的那条通道重铺"里的 `old.remote` 也没了，
+  `prepare_index` 简化为"流在且非回放就直接返回，否则 `open()`"；`records()` 的报错文案
+  不变。见本段上面那条「只走远程中继」。）
 
 - **回放窗口三处体验修正（2026-12-02 真机反馈）**：① **读索引卡 20 秒**——根因是设备
   同一时刻只认一条 MISS 会话，详情页直播正推着的时候另开一条读索引，设备零响应，界面
@@ -665,6 +689,8 @@
   `docs/dev/packaging-release.md`。
 
 - **监控页：不自动播 + 封面 + 预热地址（2026-11-19 晚）**：① 进页面**不再默认取流**
+  （**后续**：预热地址 2026-12-02 已整条删除，`showEvent` 现在不调用任何取流接口，见本轮
+  那条「只走远程中继」）
   （用户：一进去 6 路齐解风扇先响），格子里放"上次那一帧的模糊图 + 播放键"；`showEvent`
   只做预热——`prepare_streams()` 登记源、`prefetch_urls()` 子线程把 RTSP 地址要到手
   （只预热局域网，且跳过"正在别处播"的 did：`open(remote=False)` 会关掉那台的 relay）。

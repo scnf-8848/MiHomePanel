@@ -166,7 +166,6 @@ class PlaybackHandoff:
     hint: str
     sub: str
     retries: int
-    lan_first_fallback: bool
     buf_bucket: int
     pos_logged: bool
     meta_logged: bool
@@ -397,9 +396,8 @@ class CameraView(QWidget):
         #: 控件当前被搬到独立窗口里播放：只影响尺寸策略，播放器/会话不动
         self._staged = False
         self._url = ""
+        #: 首帧前还允许自动重连几次（只对瞬时错误，见 ``_on_error``）
         self._retries = 1
-        #: 这次是"局域网优先的局域网会话"：明确失败时不再重连同一地址，交给外层切远程
-        self._lan_first_fallback = False
         #: 加载态进度条的相位（0..1），由 ``_clock`` 推进
         self._progress = 0.0
         self._hover = False
@@ -732,7 +730,6 @@ class CameraView(QWidget):
             hint=self._hint,
             sub=self._sub,
             retries=self._retries,
-            lan_first_fallback=self._lan_first_fallback,
             buf_bucket=self._buf_bucket,
             pos_logged=self._pos_logged,
             meta_logged=self._meta_logged,
@@ -815,7 +812,6 @@ class CameraView(QWidget):
         self._hint = handoff.hint
         self._sub = handoff.sub
         self._retries = handoff.retries
-        self._lan_first_fallback = handoff.lan_first_fallback
         self._buf_bucket = handoff.buf_bucket
         self._pos_logged = handoff.pos_logged
         self._meta_logged = handoff.meta_logged
@@ -1026,13 +1022,6 @@ class CameraView(QWidget):
         player.setSource(QUrl(self._variant(url, _TRACK_VIDEO)))
         player.play()
 
-    def set_immediate_fallback(self, enabled: bool) -> None:
-        """局域网优先的局域网会话：明确失败后不再重连同一地址。
-
-        外层会在 ``play()`` 之前设置它；不带这个标记时保留原来的"首帧前自动重连一次"。
-        """
-        self._lan_first_fallback = bool(enabled)
-
     def toggle(self) -> None:
         """播放键 / 暂停键共用的开关。"""
         if self._state == CameraView.PLAYING and self._player is not None:
@@ -1212,12 +1201,6 @@ class CameraView(QWidget):
             "播放器报错",
             f"{_ERROR_NAMES.get(_err, str(_err))}: {message or ''}",
         )
-        if self._lan_first_fallback and not self._frames:
-            # 局域网优先的局域网会话，首帧前只要报错就是明确失败（InvalidMedia /
-            # Could not open file / 连接被拒）：不重连同一个地址，直接进错误态，
-            # 由外层立刻切远程中继（只切一次）
-            self._retries = 0
-            timing.mark("明确失败：不重连同一地址", "交给外层切远程中继")
         # 首帧之前出错多半是瞬时的（go2rtc 刚起、RTSP 协商撞了一下），自己重连一次，
         # 别让用户为一次握手失败去点重试
         if self._retries > 0 and self._url:
@@ -1251,10 +1234,6 @@ class CameraView(QWidget):
         timing.mark(
             "媒体状态", f"{_MEDIA_STATUS_NAMES.get(status, str(status))}{buffer}"
         )
-        if status == QMediaPlayer.InvalidMedia and self._lan_first_fallback:
-            # 真正的通道切换交给 errorOccurred（它总会跟着来）；这里只标一下，
-            # 免得两条信号各触发一次回落。万一只有状态没有报错，9 秒看门狗兜底。
-            timing.mark("明确失败（InvalidMedia）", "等待报错后切远程")
         # 状态一变就重排按钮：喇叭的显隐看的是"在播 / 暂停 + 这台设备有没有音轨"，
         # 前者由状态决定，所以每个媒体状态都刷一次最省心。
         if status == QMediaPlayer.EndOfMedia and not self._stopping:
