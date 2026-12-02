@@ -113,6 +113,20 @@
 
 ## 最近完成（2026-11-15 ~ 12-02）
 
+- **读录像索引自动重试 + 左侧列表整行展开（2026-12-02 真机）**：用户报"录像列表加载
+  失败率高，要反复重试"和"左侧列表展不开，最左有个控件看不到也点不到"。
+  ① 失败是两段 UDP 握手偶发无响应：relay 发现阶段（`远程中继没有响应`）和 MISS 的
+  32108 握手（Go 原话 `read udp [::]:65126: i/o timeout`）。`_load_worker` 改成最多
+  3 次、间隔 1 s / 2 s，**每次重试前先 `release(did)`** 换一条新 relay（半死的会话上
+  重试只会再超时）；`camera.retryable()` 按 kind 挡掉离线 / 缺组件 / 凭据不全的次数
+  浪费；`records()` 把 Go 原话翻成"设备没有响应（可能刚断开上一路画面）"。
+  ② 列表展不开的根因是 `QTreeWidget::item` 的 padding/背景**盖住了 Qt 原生 branch
+  指示器**：箭头看不见、那块区域点了也没反应。改成关掉原生指示器（`rootIsDecorated
+  (False)` + `QTreeView::branch{image:none}`，**只关 root 不够，子节点照样画**），
+  行首用 `▸`/`▾` 字符箭头，**整行点击就是展开/收起**，双击不再自展开。
+  门禁：**73 个 verify 0 失败**（playback_window 18 → 32 项），ruff `F,E9` 干净。
+  → `docs/dev/camera.md`「左侧列表的展开箭头要自己画」「读索引会偶发失败」
+
 - **点 X 关不掉程序：两处"已删对象"（2026-12-02 真机）**：终端 traceback 指向
   `closeEvent → hide_to_tray → _release_camera_sessions`，两段都是 RuntimeError。
   ① `close_all_playbacks()` 对**已被详情页连坐销毁**的 `PlaybackWindow` 调 `close()`

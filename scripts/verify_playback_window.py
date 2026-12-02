@@ -22,7 +22,7 @@ os.environ["MIHOME_DATA_DIR"] = str(_TMP / "data")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from mihome.core.camera import RecordSegment  # noqa: E402
+from mihome.core.camera import CameraError, RecordSegment  # noqa: E402
 from mihome.ui import playback_window as pw  # noqa: E402
 from mihome.ui import theme  # noqa: E402
 
@@ -56,8 +56,11 @@ class FakeNode:
 class FakeService:
     epoch = 1
 
-    def __init__(self) -> None:
+    def __init__(self, fail_first: int = 0) -> None:
         self.calls: list[tuple] = []
+        #: 前 N 次 records() 抛"设备没响应"（模拟远程握手的偶发超时）
+        self.fail_first = fail_first
+        self._records_failed = 0
         base = 1796212649
         self._records = [
             RecordSegment(base, 60, True),
@@ -80,7 +83,13 @@ class FakeService:
 
     def records(self, did):
         self.calls.append(("records", did))
+        if self._records_failed < self.fail_first:
+            self._records_failed += 1
+            raise CameraError("设备没有响应（可能刚断开上一路画面）", "device_timeout")
         return list(self._records)
+
+    def release(self, did=""):
+        self.calls.append(("release", did))
 
     def open(self, client, node, *, playback=None, guard=None):
         self.calls.append(("open", playback))
@@ -130,11 +139,25 @@ def main() -> int:
             str(service.calls),
         )
         check("天节点 2 个", tree.topLevelItemCount() == 2, str(tree.topLevelItemCount()))
+        check("不画 Qt 自带分支箭头", not tree.rootIsDecorated())
+        check("双击不自动展开（整行点击才是开关）", not tree.expandsOnDoubleClick())
 
         day0 = tree.topLevelItem(0)
+        check("天节点带收起箭头", day0.text(0).startswith(pw._ARROW_SHUT), day0.text(0))
+        # 点整行展开：真机上就是这样用的（没有分支箭头可点）
+        win._on_item_clicked(day0, 0)
+        pump(app, 0.2)
+        check("点一行就展开", day0.isExpanded() and day0.childCount() >= 1, str(day0.isExpanded()))
+        check("展开后箭头朝下", day0.text(0).startswith(pw._ARROW_OPEN), day0.text(0))
+        win._on_item_clicked(day0, 0)
+        pump(app, 0.1)
+        check("再点一行就收起", not day0.isExpanded())
+        check("收起后箭头复位", day0.text(0).startswith(pw._ARROW_SHUT), day0.text(0))
         day0.setExpanded(True)
         pump(app, 0.2)
         check("展开出小时节点", day0.childCount() >= 1, str(day0.childCount()))
+        check("小时节点也带箭头", day0.child(0).text(0).startswith(pw._ARROW_SHUT),
+              day0.child(0).text(0))
 
         # 收集已展开出来的所有段节点，点第一段起流、第二段走热跳
         seg_items = []
@@ -207,6 +230,38 @@ def main() -> int:
         win.close()
         pump(app, 0.2)
         check("关窗换回直播", any(c[0] == "set_live" for c in service.calls), str(service.calls))
+
+        # 偶发超时要自动重试：第一次 records() 抛 device_timeout，第二次成功。
+        # 重试前必须先 release 掉半死的 relay（在坏会话上再试一次只会再超时）。
+        flaky = FakeService(fail_first=1)
+        pw.camera_service = lambda: flaky  # type: ignore[assignment]
+        win2 = pw.PlaybackWindow(FakeClient(), FakeNode(),
+                                 theme.palette_for("light", "light"), accent="#3D7EFF")
+        win2._view.play = lambda url: None  # type: ignore[method-assign]
+        pump(app, 3.0)
+        tries = [c for c in flaky.calls if c[0] == "records"]
+        check("失败后自动重试", len(tries) == 2, str(flaky.calls))
+        check("重试前放掉旧 relay", any(c[0] == "release" for c in flaky.calls), str(flaky.calls))
+        check("重试成功后列表照常出来", win2._tree.topLevelItemCount() == 2,
+              str(win2._tree.topLevelItemCount()))
+        check("重试成功后不显示失败", win2._retry.isHidden())
+        win2.close()
+        pump(app, 0.2)
+
+        # 不可重试的失败（设备离线）不该白白多试两轮
+        offline = FakeService()
+        offline.prepare_index = lambda client, node: (_ for _ in ()).throw(
+            CameraError("设备离线，无法取流", "offline")
+        )
+        pw.camera_service = lambda: offline  # type: ignore[assignment]
+        win3 = pw.PlaybackWindow(FakeClient(), FakeNode(),
+                                 theme.palette_for("light", "light"), accent="#3D7EFF")
+        pump(app, 1.5)
+        check("离线不重试", not [c for c in offline.calls if c[0] == "release"],
+              str(offline.calls))
+        check("离线给结论", "设备离线" in win3._status.text(), win3._status.text())
+        win3.close()
+        pump(app, 0.2)
     finally:
         pw.camera_service = original  # type: ignore[assignment]
 

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import weakref
 from datetime import date, datetime
 from typing import Any
@@ -32,7 +33,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.camera import CameraError, RecordSegment, shared as camera_service
+from ..core.camera import CameraError, RecordSegment, retryable
+from ..core.camera import shared as camera_service
 from . import theme
 from .camera_view import CameraView
 from .chrome import TitleBar, WindowFrame
@@ -42,6 +44,12 @@ from .wheel_guard import SafeSlider
 SEG_ROLE = int(Qt.ItemDataRole.UserRole)
 
 _WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+#: 可展开节点的箭头。不用 Qt 自带的 branch 指示器：它在这个样式表下画不出来
+#: （`QTreeWidget::item` 设了 padding，分支区被挤到可视区外，看着有个空控件但
+#: 点不到），所以自己用字符画一支、整行都能点（2026-12-02 真机反馈）。
+_ARROW_OPEN = "▾"
+_ARROW_SHUT = "▸"
 
 _OPEN: list[weakref.ReferenceType[PlaybackWindow]] = []
 
@@ -85,8 +93,17 @@ class PlaybackWindow(QWidget):
     closed = Signal()
     #: 后台读索引回来：(token, 段列表 | None, 错误)
     _loaded = Signal(int, object, str)
+    #: 后台读索引的进度（重试时说一句"正在重试"）：(token, 文案)
+    _note = Signal(int, str)
     #: 后台取址回来：(token, rtsp 地址, 错误)
     _opened = Signal(int, str, str)
+
+    #: 读一次索引最多试几次。远程中继的 UDP 握手和后面 MISS 的 32108 握手都会偶发
+    #: 无响应（2026-12-02 真机：失败后手动点一次「重试」通常就过去了），所以这里
+    #: 自动重试，而且**每次换一条新 relay**——在坏会话上重试是白等。
+    _ATTEMPTS = 3
+    #: 每次重试前等多久（秒），按次序取；次数多于表长就沿用最后一个。
+    _RETRY_DELAYS = (1.0, 2.0)
 
     def __init__(
         self,
@@ -120,6 +137,7 @@ class PlaybackWindow(QWidget):
         self._seek_check.timeout.connect(self._verify_seek)
         _OPEN.append(weakref.ref(self))
         self._loaded.connect(self._on_loaded)
+        self._note.connect(self._on_note)
         self._opened.connect(self._on_opened)
 
         self.setWindowTitle(f"{self._name} · 录像回放")
@@ -160,6 +178,10 @@ class PlaybackWindow(QWidget):
         self._tree.setHeaderHidden(True)
         self._tree.setIndentation(14)
         self._tree.setUniformRowHeights(True)
+        # 自己画箭头、整行可点：Qt 自带的 branch 指示器在这套样式表下看不见也点
+        # 不到（2026-12-02 用户报「最左侧似乎有个控件但看不到也交互不了」）。
+        self._tree.setRootIsDecorated(False)
+        self._tree.setExpandsOnDoubleClick(False)
         self._tree.setMinimumWidth(268)
         self._tree.setMaximumWidth(360)
         self._tree.setAnimated(True)
@@ -169,9 +191,15 @@ class PlaybackWindow(QWidget):
             f"QTreeWidget::item{{padding:5px 6px;border-radius:6px;}}"
             f"QTreeWidget::item:hover{{background:{palette.card_hover};}}"
             f"QTreeWidget::item:selected{{background:{palette.accent_soft};color:{palette.text};}}"
+            # 把 Qt 自带的 branch 指示器彻底关掉：`item` 上设了 padding 和背景，
+            # 它会盖住分支区，箭头看不见、只剩一块能点但不响应的空档。层级用
+            # 文字箭头表示、整行点击展开（见 `_on_item_clicked`）。
+            "QTreeView::branch{background:transparent;border:none;image:none;}"
         )
         self._tree.itemClicked.connect(self._on_item_clicked)
         self._tree.itemExpanded.connect(self._on_expanded)
+        self._tree.itemExpanded.connect(lambda item: self._set_arrow(item, True))
+        self._tree.itemCollapsed.connect(lambda item: self._set_arrow(item, False))
         body.addWidget(self._tree, 0)
 
         right = QVBoxLayout()
@@ -328,21 +356,58 @@ class PlaybackWindow(QWidget):
         threading.Thread(target=self._load_worker, args=(self._load_token,), daemon=True).start()
 
     def _load_worker(self, token: int) -> None:
+        """后台读索引，**失败自动重试**。
+
+        远程只此一条路，而这条路上的两段 UDP 握手都会偶发无响应：relay 发现
+        阶段回一句「远程中继没有响应」，MISS 的 32108 握手则抛 Go 的
+        ``read udp [::]:65126: i/o timeout``。两者的共同点是"再试一次就好了"
+        （2026-12-02 真机：用户得反复点「重试」才成功），所以这里替用户点。
+
+        每次重试前先 ``release(did)``：上一轮的 relay 可能只是半死（握手完成、
+        上游已经不通），在它上面重试只会再超时一次。
+        """
         service = camera_service()
-        try:
-            # 光确保进程在跑不够：流本身可能已经不在了（关详情页画面时
-            # ``playbacks().release()`` 走远程会连 relay 一起关、顺手删掉这条流），
-            # 那样 go2rtc 只会回一句 "unknown stream: cam_<did>"。读索引要求流在、
-            # 而且源是 ``xiaomi://``，所以先按节点把它重新铺回去（只登记、不取流）。
-            service.prepare_index(self._client, self._node)
-            records = service.records(self._did)
-        except CameraError as exc:
-            self._loaded.emit(token, None, str(exc))
+        last = ""
+        tries = 0
+        while tries < self._ATTEMPTS:
+            if self._closing or token != self._load_token:
+                return
+            if tries:
+                delay = self._RETRY_DELAYS[min(tries - 1, len(self._RETRY_DELAYS) - 1)]
+                self._note.emit(token, f"没连上，正在重试（{tries + 1}/{self._ATTEMPTS}）…")
+                time.sleep(delay)
+                if self._closing or token != self._load_token:
+                    return
+                try:
+                    service.release(self._did)  # 放掉可能半死的 relay 与流
+                except Exception:  # noqa: BLE001 - 清理失败不该拦住重试
+                    pass
+            tries += 1
+            try:
+                # 光确保进程在跑不够：流本身可能已经不在了（关详情页画面时
+                # ``playbacks().release()`` 走远程会连 relay 一起关、顺手删掉这条流），
+                # 那样 go2rtc 只会回一句 "unknown stream: cam_<did>"。读索引要求流在、
+                # 而且源是 ``xiaomi://``，所以先按节点把它重新铺回去（只登记、不取流）。
+                service.prepare_index(self._client, self._node)
+                records = service.records(self._did)
+            except CameraError as exc:
+                last = str(exc)
+                if not retryable(exc):
+                    break
+                continue
+            except Exception as exc:  # noqa: BLE001 - 线程里不能把异常吞掉不报
+                last = f"{type(exc).__name__}: {exc}"
+                continue
+            self._loaded.emit(token, records, "")
             return
-        except Exception as exc:  # noqa: BLE001 - 线程里不能把异常吞掉不报
-            self._loaded.emit(token, None, f"{type(exc).__name__}: {exc}")
+        if tries > 1:
+            last = f"{last}（已自动重试 {tries} 次）"
+        self._loaded.emit(token, None, last)
+
+    def _on_note(self, token: int, text: str) -> None:
+        if self._closing or token != self._load_token:
             return
-        self._loaded.emit(token, records, "")
+        self._status.setText(text)
 
     def _on_loaded(self, token: int, records: object, error: str) -> None:
         if self._closing or token != self._load_token:
@@ -363,15 +428,26 @@ class PlaybackWindow(QWidget):
 
         for day in sorted(self._by_day, reverse=True):
             segs = self._by_day[day]
-            top = QTreeWidgetItem([f"{day.month:02d}月{day.day:02d}日 {_WEEKDAYS[day.weekday()]}"
-                                   f"   {len(segs)} 段"])
-            top.setData(0, SEG_ROLE, self._make_payload("day", day))
+            label = (f"{day.month:02d}月{day.day:02d}日 {_WEEKDAYS[day.weekday()]}"
+                     f"   {len(segs)} 段")
+            top = QTreeWidgetItem([f"{_ARROW_SHUT}  {label}"])
+            top.setData(0, SEG_ROLE, self._make_payload("day", day, label))
+            top.setToolTip(0, "点击展开／收起这一天")
             self._tree.addTopLevelItem(top)
         self._status.setText(f"{len(items)} 段录像 · 点任意一段开始播放")
 
     @staticmethod
-    def _make_payload(kind: str, value: Any) -> dict[str, Any]:
-        return {"kind": kind, "value": value}
+    def _make_payload(kind: str, value: Any, label: str = "") -> dict[str, Any]:
+        return {"kind": kind, "value": value, "label": label}
+
+    @staticmethod
+    def _set_arrow(item: QTreeWidgetItem, opened: bool) -> None:
+        """把「展开/收起」的箭头画在行首（payload 里存了不带箭头的原文）。"""
+        payload = item.data(0, SEG_ROLE) or {}
+        label = payload.get("label")
+        if not label:
+            return  # 分钟段没有 label：它不可展开，行首不留空位
+        item.setText(0, f"{_ARROW_OPEN if opened else _ARROW_SHUT}  {label}")
 
     def _on_expanded(self, item: QTreeWidgetItem) -> None:
         if item.childCount():
@@ -389,8 +465,10 @@ class PlaybackWindow(QWidget):
             groups.setdefault(datetime.fromtimestamp(seg.start).hour, []).append(seg)
         for hour in sorted(groups, reverse=True):
             segs = groups[hour]
-            child = QTreeWidgetItem([f"{hour:02d} 时   {len(segs)} 段"])
-            child.setData(0, SEG_ROLE, self._make_payload("hour", (day, hour)))
+            label = f"{hour:02d} 时   {len(segs)} 段"
+            child = QTreeWidgetItem([f"{_ARROW_SHUT}  {label}"])
+            child.setData(0, SEG_ROLE, self._make_payload("hour", (day, hour), label))
+            child.setToolTip(0, "点击展开／收起这个小时")
             item.addChild(child)
 
     def _fill_segments(self, item: QTreeWidgetItem, key: tuple[date, int]) -> None:
@@ -406,9 +484,14 @@ class PlaybackWindow(QWidget):
             item.addChild(child)
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        """点分钟段 = 播它；点天/小时行 = 展开或收起（没有分支箭头可点，整行就是
+        开关）。"""
         payload = item.data(0, SEG_ROLE) or {}
-        if payload.get("kind") == "seg":
+        kind = payload.get("kind")
+        if kind == "seg":
             self._play(payload["value"])
+        elif kind in ("day", "hour"):
+            item.setExpanded(not item.isExpanded())
 
     # -- 播放 ------------------------------------------------------------
     def _play(self, seg: RecordSegment) -> None:

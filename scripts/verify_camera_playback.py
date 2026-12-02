@@ -29,6 +29,7 @@ from mihome.core.camera import (  # noqa: E402
     CameraSource,
     Go2rtcRuntime,
     RecordSegment,
+    retryable,
 )
 
 OK = 0
@@ -136,8 +137,21 @@ def main() -> int:
     try:
         rt.records("111")
         check("records 失败要抛", False)
-    except CameraError:
+    except CameraError as exc:
         check("records 失败要抛", True)
+        check("没卡照原话说", "no card" in str(exc) and exc.kind == "go2rtc", str(exc))
+
+    # 设备在这段时间一个字都没回：Go 侧原话是 ``read udp [::]:65126: i/o timeout``，
+    # 这句既看不出原因也给不出下一步，换成"设备没有响应"并标成可重试。
+    rt._call = lambda method, path, **kw: {  # type: ignore[method-assign]
+        "ok": False, "error": "read udp [::]:65126: i/o timeout"
+    }
+    try:
+        rt.records("111")
+        check("超时要抛", False)
+    except CameraError as exc:
+        check("超时说人话", "设备没有响应" in str(exc), str(exc))
+        check("超时可重试", exc.kind == "device_timeout" and retryable(exc), exc.kind)
 
     # 4. jump_playback：接口不通时返回 False，不抛
     def boom(method: str, path: str, **kw):

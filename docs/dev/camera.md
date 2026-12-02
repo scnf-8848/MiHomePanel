@@ -656,6 +656,22 @@ Go 1.27.3、两个补丁各自作用、构建日期、实测首帧区间、安�
 `autoswitchtolive=0` 自己停，`CameraView` 新增的 `finished` 信号据此显示"已播完"，
 **不自动播下一段**——主场景是按小时跳着找事件，不是连续看。
 
+**左侧列表的展开箭头要自己画（2026-12-02 用户报「最左侧有个控件但看不到也交互
+不了」）**：`QTreeWidget::item` 设了 `padding` 和 `background`/`selected` 背景之后，
+Qt 自带的 branch 指示器（那个小三角）会被**item 背景盖住**——箭头看不见，但它占着
+一块 0 宽/被覆盖的区域，点上去也没反应，整张列表等于没法展开。修法不是调 padding，
+而是**不用它**：
+
+- `setRootIsDecorated(False)` + 样式表里 `QTreeView::branch{image:none;background:
+  transparent;border:none;}`，把三个层级的原生指示器全关掉（只关 root 不够，**子
+  节点照样会画**，会出现"我画的箭头 + Qt 箭头"两个并排）；
+- 行首用一个字符箭头 `▸` / `▾`（`_ARROW_SHUT` / `_ARROW_OPEN`）画在**文字里**，
+  展开/收起时由 `itemExpanded` / `itemCollapsed` 换成另一个字符；不带箭头的原文
+  存在 payload 的 `label` 里，段节点没有 `label` 所以行首不留空位；
+- **整行点击就是开关**（`_on_item_clicked` 里 `setExpanded(not isExpanded())`），
+  没有"只能点小三角"的隐藏区域；`setExpandsOnDoubleClick(False)` 免得双击连开带关。
+  段节点点击仍是播放。
+
 **进度条与拖动（2026-12-02 加）**：画面下方一行「进度条 + 00:12 / 01:00」。
 
 - 总长用**索引里的时长**，不用播放器的 `duration()`：RTSP 直播流的 duration 恒为
@@ -680,6 +696,24 @@ Go 1.27.3、两个补丁各自作用、构建日期、实测首帧区间、安�
    `miss: records timeout`，两种话该给的下一步动作完全不同；
 4. 失败时状态行右侧出现**「重试」**，不用关窗重开。
 
+**读索引会偶发失败，所以要自动重试（2026-12-02 第三次真机，用户报「失败率高、要反复
+点重试」）**。失败有两种长相，都在 UDP 握手上，跟"卡里有没有录像"无关：
+
+- `远程中继没有响应（检查网络后重试）`——relay 的 `RLY_TO` 发现阶段没人应答；
+- `read udp [::]:65126: i/o timeout`——relay 通了，但设备对 MISS 的 32108 握手
+  （`msgLanSearch` → `msgPunchPkt` → `msgP2PRdy`，Go 侧 deadline 5 秒）一个字没回。
+
+两者都是**换个会话再来一次就好**。所以 `PlaybackWindow._load_worker` 自己重试：
+最多 3 次，间隔 1 s / 2 s，**每次重试前先 `CameraService.release(did)`**——上一轮的
+relay 可能只是半死（握手成功、上游已断），在它上面重试只会再超时一次。重试时状态行
+写"没连上，正在重试（2/3）…"，全部失败才露出「重试」按钮并写"已自动重试 N 次"。
+
+哪些失败值得重试由 `CameraError.kind` 决定（`camera.retryable()`）：`offline` /
+`no_binary` / `auth` / `not_camera` / `unknown_device` / `cancelled` 一次就停，
+重试只是让用户多等十几秒。同时 `records()` 把 Go 那句原话翻译成
+"设备没有响应（可能刚断开上一路画面）"并标 `device_timeout`——原来的
+`read udp [::]:65126: i/o timeout` 既看不出原因也给不出下一步。
+
 **读索引前还要把流铺回去（2026-12-02 第二次真机，`unknown stream`）**：上面第 1 步的
 `playbacks().release()` 走远程时会连 relay 一起关，`CameraService.release()` 顺手把
 这条流从 go2rtc 删掉（那是 11-29 的 60 s 卡顿修复）；也可能这条流压根没登记过
@@ -697,9 +731,10 @@ Go 1.27.3、两个补丁各自作用、构建日期、实测首帧区间、安�
 `records()` 自己只做能力校验（流不在 / 是回放源就给一句能操作的话），不再负责铺源。
 起段那边同一条通道（只有远程中继），`open(..., playback=...)` 不再需要通道参数。
 
-**验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 热跳降级 /
-三态探测 / 读索引前让出直播 / 铺源四种情形）、`scripts/verify_playback_window.py`（三级懒加载 / 点段走
-open / 在播走热跳 / 关窗换回直播 / 进度与拖动的基线和降级）。
+**验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 超时话术 /
+热跳降级 / 三态探测 / 读索引前让出直播 / 铺源四种情形）、`scripts/verify_playback_window.py`
+（三级懒加载 / 点行展开与箭头 / 点段走 open / 在播走热跳 / 失败自动重试 / 离线不重试 /
+关窗换回直播 / 进度与拖动的基线和降级）。
 真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
 
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`

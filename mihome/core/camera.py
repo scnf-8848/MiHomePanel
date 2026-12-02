@@ -80,6 +80,39 @@ def is_camera(model: str, category: str = "") -> bool:
     return category == "camera" or "camera" in (model or "").lower()
 
 
+#: Go 侧「设备没回包」的几种原话。它给的是 Go 的 net 错误（``read udp [::]:65126:
+#: i/o timeout``）或 ``miss: records timeout``，都只有一个意思：设备在这段时间里
+#: 一个字节都没回。这类错误**重试有意义**，别的（没卡、没权限）没有。
+_TIMEOUT_WORDS = ("i/o timeout", "records timeout", "records read failed", "timed out")
+
+
+def _is_timeout_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(word in low for word in _TIMEOUT_WORDS)
+
+
+#: 这些 kind 重试没有意义：设备离线、缺组件、凭据不全，重试多少次都是同一句话，
+#: 只会让用户多等十几秒。
+_NO_RETRY_KINDS = frozenset({
+    "not_camera",
+    "offline",
+    "no_binary",
+    "auth",
+    "unknown_device",
+    "cancelled",
+})
+
+
+def retryable(exc: CameraError) -> bool:
+    """这次失败值不值得自动重试。
+
+    远程中继的 UDP 握手（2–4 秒）和后面 MISS 的 32108 握手（5 秒上限）都会偶发
+    无响应：2026-12-02 真机上读一次录像索引失败率不低，手动点一次「重试」通常就
+    过去了。这种必须自动重试；离线 / 缺组件那几种重试是纯浪费。
+    """
+    return exc.kind not in _NO_RETRY_KINDS
+
+
 # 2026-12-02 起**只走远程中继**：局域网直连那条路（探测 + 直连 URL + lan_first 回落）
 # 整条删掉了（用户定的）。``CameraSource.localip`` 只作为设备信息留着。
 
@@ -516,9 +549,17 @@ class Go2rtcRuntime:
         try:
             body = self._call("GET", "api/xiaomi/records", name=name, channel="0", bytes="24")
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            raise CameraError(f"读录像索引失败：{exc}", "go2rtc") from exc
+            raise CameraError("设备没有响应（可能刚断开上一路画面）", "device_timeout") from exc
         if not body.get("ok"):
-            raise CameraError(f"读录像索引失败：{body.get('error') or '设备没有返回数据'}", "go2rtc")
+            raw = str(body.get("error") or "")
+            if _is_timeout_text(raw):
+                # 别把 ``read udp [::]:65126: i/o timeout`` 这种原样甩给用户：
+                # 这句话既看不出是设备没答，也说不出下一步该干什么。
+                raise CameraError("设备没有响应（可能刚断开上一路画面）", "device_timeout")
+            raise CameraError(
+                f"读录像索引失败：{raw or '设备没有返回数据'}",
+                "go2rtc",
+            )
         out: list[RecordSegment] = []
         for item in body.get("records") or []:
             try:
@@ -1327,5 +1368,6 @@ __all__ = [
     "is_camera",
     "missing_binary_hint",
     "program_dirs",
+    "retryable",
     "shared",
 ]
