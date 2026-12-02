@@ -95,8 +95,13 @@
   上游 `xiaomi` 分支换票会**丢掉 start/duration**（必须新 scheme 自己补回去）、probe 吃掉
   段首整帧要**重发一次 `0x10d`** 补偿（首帧水印因此精确等于段起点，起播 2.9–3.2 s）、
   换段用同名重新注册即可。
-  剩余工作量：go2rtc 正式补丁（playback 模式）、Python 会话互斥、详情页分段列表 UI。
-  见 [mijia-desktop-video.md](mijia-desktop-video.md) §6.2.1 / §6.2.2 / §6.2.3 与 `TODO.md` B 段。
+  剩余工作量：go2rtc 正式补丁（playback + 热跳）、Python 复用观看位、独立回放窗口 UI。
+  **§6.2.4（12-02 深夜）**：用户改为「播一段就停、不连播，跨段跳转优先」，遂验热跳——
+  同一条 RTSP 会话连跳 3 次**不断流**，19.4 fps（基线 20.2），换段延迟 **456/525/491 ms**，
+  比断线重连 2.9–3.2 s 快 5–6 倍；坑是换段首帧 `Timestamp/Sequence=0` 必须偏移平移
+  （否则 `bad cseq` 掉到 7.5 fps）、先到 1–6 个旧段 P 帧要等 IDR、跳不存在的段会读超时
+  弄死连接。索引一次 0.75 s / 516 KB 覆盖 5.9 天，层级列表不用分页。
+  见 [mijia-desktop-video.md](mijia-desktop-video.md) §6.2.1–§6.2.4 与 `TODO.md` B 段。
 - **极客版登录码放多久会过期**：纯好奇，不是落地前置。2026-11-13 已从待办清单
   移入 [mijia-geek-login-code.md](mijia-geek-login-code.md) **第 6.1 节**（测法一并存档）。
   **测完回填该节，并在本页改状态。**
