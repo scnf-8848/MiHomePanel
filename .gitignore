@@ -45,3 +45,6 @@ desktop.ini
 .privacy-words.txt
 # 发布产物（防手滑）
 *.zip
+
+# go2rtc 在 CWD 落盘的换票缓存（探针会写进仓库根，别入库）
+vendor-cache.json
