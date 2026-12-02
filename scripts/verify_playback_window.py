@@ -20,6 +20,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _TMP = Path(tempfile.mkdtemp(prefix="mihome-pw-"))
 os.environ["MIHOME_DATA_DIR"] = str(_TMP / "data")
 
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from mihome.core.camera import CameraError, RecordSegment  # noqa: E402
@@ -63,6 +65,8 @@ class FakeService:
         self._records_failed = 0
         #: 这一路当前是不是回放源（`is_playback` 的假实现）
         self.playback_source = False
+        #: 当前组件支不支持段内 offset（`seek_supported` 的假实现）
+        self.seek_cap = True
         #: `last_stream_error` 要回的话（空串 = 没读到原因）
         self.stream_error = ""
         base = 1796212649
@@ -114,12 +118,26 @@ class FakeService:
         self.calls.append(("open", playback))
         return "rtsp://127.0.0.1:8554/cam_111"
 
-    def jump_playback(self, did, start, duration):
-        self.calls.append(("jump", start, duration))
+    def jump_playback(self, did, start, duration, offset=0):
+        self.calls.append(("jump", start, duration, offset))
         return True
+
+    def seek_supported(self, did):
+        self.calls.append(("seek_supported", did))
+        return self.seek_cap
 
     def set_live(self, did):
         self.calls.append(("set_live", did))
+
+    def leave_playback(self, did):
+        #: 回放窗口关闭：拆掉回放遗留的 relay（详情页随后 open 用新隧道起直播）
+        self.calls.append(("leave_playback", did))
+        return True
+
+    def yield_device(self, did):
+        #: 打开回放时详情页在播：先把那边的流和 relay 收掉再读索引
+        self.calls.append(("yield_device", did))
+        return True
 
 
 def pump(app: QApplication, seconds: float = 2.0) -> None:
@@ -146,6 +164,15 @@ def main() -> int:
             win._view._state = pw.CameraView.PLAYING
 
         win._view.play = fake_play  # type: ignore[method-assign]
+
+        # 列表提示必须在**左侧列表区**，不能跑到右侧状态行（2026-12-03 用户要求）。
+        # 此刻事件循环还没转过，后台线程即使读完了，`_loaded` 也还是排队状态。
+        check("加载提示在列表区",
+              win._list_stack.currentWidget() is win._list_tip_page,
+              str(win._list_stack.currentWidget()))
+        check("列表区显示读取文案", "正在读取录像列表" in win._list_tip.text(),
+              win._list_tip.text())
+        check("右侧状态行不再承担列表提示", win._status.text() == "", win._status.text())
 
         pump(app, 1.5)
         tree = win._tree
@@ -234,6 +261,24 @@ def main() -> int:
                   str(service.calls))
             check("加载中不走 open", len([c for c in service.calls if c[0] == "open"]) == opens,
                   str(service.calls))
+
+            # 用户暂停后点另一段：热跳只换 producer，必须主动 play() 并收回
+            # LOADING；否则播放键和"正在切换"叠在一起，新帧也不会被消费。
+            win._view._state = pw.CameraView.PAUSED
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            win._play(third)
+            pump(app, 0.15)
+            check(
+                "暂停后换段仍热跳",
+                len([c for c in service.calls if c[0] == "jump"]) == jumps + 1,
+                str(service.calls),
+            )
+            check(
+                "暂停后换段自动恢复",
+                win._view.state == pw.CameraView.LOADING,
+                win._view.state,
+            )
+            win._frame_watch.stop()
             service.playback_source = False
 
             # 刚读完索引就点段：先等一下再拨。这段等待已经从 1.5 秒压到 0.4 秒
@@ -310,38 +355,66 @@ def main() -> int:
         check("进度条露出", not win._prog_row.isHidden())
         check("滑杆量程=段长", win._prog.maximum() == 60000, str(win._prog.maximum()))
 
-        # 拖动：换算成播放器时间轴再 seek（基线要加回去）
-        seeked: list[int] = []
-        win._view.seek = lambda ms: seeked.append(ms)  # type: ignore[method-assign]
+        # 拖动：回放流本身不可 seek，走 go2rtc 段内 offset 热跳
+        win._seek_cap = True
+        win._seek_ok = True
         win._seg_base = 120000
+        win._view.position = lambda: 150000  # type: ignore[method-assign]
+        before = len([c for c in service.calls if c[0] == "jump"])
         win._prog.setValue(45000)
         win._on_seek_released()
-        check("seek 加上基线", seeked == [165000], str(seeked))
+        jumps = [c for c in service.calls if c[0] == "jump"]
+        check(
+            "段内跳转 offset=45s",
+            len(jumps) == before + 1 and jumps[-1][3] == 45,
+            str(jumps[-1:]),
+        )
+        check("跳转后进度对齐", win._elapsed() == 45000, str(win._elapsed()))
+        win._seek_check.stop()  # 别让 1.5 秒后的核对恢复状态行
 
-        # 没跳过去 → 判定这一段不支持拖动，滑杆变只读（不骗人）
-        win._seek_check.stop()  # 上一次松手起的核对定时器别插进来
+        # 旧组件没有 offset → 滑杆只读，不把"段头重播"当成跳转
         win._seek_ok = True
-        win._seek_target = 45000
-        win._seg_base = 120000
-        win._view.position = lambda: 121000  # type: ignore[method-assign]
-        win._verify_seek()
-        check("seek 无效则只读", not win._seek_ok and not win._prog.isEnabled())
+        win._seek_cap = False
+        win._prog.setValue(30000)
+        win._on_seek_released()
+        check("旧组件拖动只读", not win._seek_ok and not win._prog.isEnabled())
+        win._seek_cap = True
+
+        # 点轨道任意位置就直接跳，不用先抓住小圆点
+        win._seek_ok = True
+        win._prog.setEnabled(True)
+        win._seg_base = 0
+        win._view.position = lambda: 0  # type: ignore[method-assign]
+        win._prog.setValue(0)
+        before = len([c for c in service.calls if c[0] == "jump"])
+        QTest.mouseClick(win._prog, Qt.LeftButton, pos=win._prog.rect().center())
+        jumps = [c for c in service.calls if c[0] == "jump"]
+        check(
+            "点击轨道直接跳",
+            len(jumps) == before + 1 and 20 <= jumps[-1][3] <= 40,
+            str(jumps[-1:]),
+        )
+        win._seek_check.stop()
+
+        check("回放窗口没有独立窗口键", win._view._pop_btn is None)
 
         win.close()
         pump(app, 0.3)
-        check("关窗换回直播", any(c[0] == "set_live" for c in service.calls), str(service.calls))
+        check("关窗拆回放隧道", any(c[0] == "leave_playback" for c in service.calls),
+              str(service.calls))
 
-        # 卡死复现：列表还在加载时点关闭。``set_live`` 要拿取流服务锁，而那一刻
-        # 后台的 open() 很可能正握着它做 relay 握手（2–4 秒，不通时 20 秒）。
+        # 卡死复现：列表还在加载时点关闭。``leave_playback`` 要拿取流服务锁，而
+        # 那一刻后台的 open() 很可能正握着它做 relay 握手（2–4 秒，不通时 20 秒）。
         # 以前在 closeEvent 里同步调，主线程直接冻住——窗口关不掉、整个程序像
         # 死机，最后只能杀进程（2026-12-02 真机）。
         slow = FakeService()
 
-        def slow_live(did: str) -> None:
+        def slow_leave(did: str) -> bool:
             time.sleep(1.0)
-            slow.calls.append(("set_live", did))
+            slow.calls.append(("leave_playback", did))
+            return True
 
-        slow.set_live = slow_live  # type: ignore[method-assign]
+        slow.leave_playback = slow_leave  # type: ignore[method-assign]
         pw.camera_service = lambda: slow  # type: ignore[assignment]
         win3 = pw.PlaybackWindow(
             FakeClient(), FakeNode(), theme.palette_for("light", "light"), accent="#3D7EFF"
@@ -351,7 +424,7 @@ def main() -> int:
         started = time.monotonic()
         win3.close()
         took = time.monotonic() - started
-        check("关窗不等锁（set_live 甩到后台）", took < 0.5, f"{took:.2f}s")
+        check("关窗不等锁（拆隧道甩到后台）", took < 0.5, f"{took:.2f}s")
 
         # 偶发超时要自动重试：第一次 records() 抛 device_timeout，第二次成功。
         # 重试前必须换一条新 relay（reset_relay：release 只挂闲置 TTL，会把半死的
@@ -415,14 +488,115 @@ def main() -> int:
         pump(app, 1.5)
         check("离线不重试", not [c for c in offline.calls if c[0] == "reset_relay"],
               str(offline.calls))
-        check("离线给结论", "设备离线" in win3._status.text(), win3._status.text())
+        check("离线给结论", "设备离线" in win3._list_tip.text(), win3._list_tip.text())
+        check("离线失败露出列表重试", not win3._list_retry.isHidden())
         win3.close()
         pump(app, 0.2)
+
+        # 列表读取失败：提示和重试都留在列表区（用上面那个一定失败的离线服务）。
+        fail_win = pw.PlaybackWindow(FakeClient(), FakeNode(),
+                                     theme.palette_for("light", "light"), accent="#3D7EFF")
+        pump(app, 0.5)
+        check("读取失败提示在列表区",
+              fail_win._list_stack.currentWidget() is fail_win._list_tip_page
+              and "读取失败" in fail_win._list_tip.text(),
+              fail_win._list_tip.text())
+        check("读取失败露出列表重试", not fail_win._list_retry.isHidden())
+        fail_win.close()
+        pump(app, 0.2)
+
+        # 成功路径：读到索引后切回列表页，段数摘要留在右侧状态行。
+        ok = FakeService()
+        pw.camera_service = lambda: ok  # type: ignore[assignment]
+        ok_win = pw.PlaybackWindow(FakeClient(), FakeNode(),
+                                   theme.palette_for("light", "light"), accent="#3D7EFF")
+        ok_win._view.play = lambda url: None  # type: ignore[method-assign]
+        pump(app, 0.8)
+        check("读取成功后切到列表页", ok_win._list_stack.currentWidget() is ok_win._tree,
+              str(ok_win._list_stack.currentWidget()))
+        check("读取成功后隐藏列表重试", ok_win._list_retry.isHidden())
+        check("段数摘要留在状态行", "5 段录像" in ok_win._status.text(), ok_win._status.text())
+        ok_win.close()
+        pump(app, 0.2)
+
+        # 详情页正在播时打开回放：必须先让出设备（删流 + 关隧道），再读索引，
+        # 否则设备只认一条 MISS 会话，列表请求会超时（2026-12-03 真机）。
+        take = FakeService()
+        pw.camera_service = lambda: take  # type: ignore[assignment]
+        take_win = pw.PlaybackWindow(FakeClient(), FakeNode(),
+                                     theme.palette_for("light", "light"),
+                                     accent="#3D7EFF", takeover=True)
+        take_win._view.play = lambda url: None  # type: ignore[method-assign]
+        pump(app, 0.8)
+        names = [c[0] for c in take.calls]
+        check("接手前先让出设备", "yield_device" in names, str(names))
+        check("让出设备在读索引之前",
+              names.index("yield_device") < names.index("records"), str(names))
+        take_win.close()
+        pump(app, 0.2)
+
+        # 卡死回归：加载线程还在 records() 里慢慢等，此时关窗必须立刻返回。
+        class SlowService(FakeService):
+            def records(self, did):
+                self.calls.append(("records", did))
+                time.sleep(3.0)
+                return list(self._records)
+
+        slow_records = SlowService()
+        pw.camera_service = lambda: slow_records  # type: ignore[assignment]
+        win_slow = pw.PlaybackWindow(FakeClient(), FakeNode(),
+                                     theme.palette_for("light", "light"), accent="#3D7EFF")
+        win_slow._view.play = lambda url: None  # type: ignore[method-assign]
+        pump(app, 0.15)  # 让后台线程进到 records() 的 sleep 里
+        started = time.monotonic()
+        win_slow.close()
+        took = time.monotonic() - started
+        check("加载中关窗不卡", took < 1.0, f"{took:.2f}s")
+        pump(app, 0.3)
     finally:
         pw.camera_service = original  # type: ignore[assignment]
 
+    test_release_nonblocking()
     print(f"\n{OK} OK / {FAIL} FAIL")
     return 0 if FAIL == 0 else 1
+
+
+def test_release_nonblocking() -> None:
+    """取流服务锁被长耗时操作占着时，``release()`` 不能阻塞调用线程。
+
+    这是“关回放窗口卡死”的真正入口：UI 线程走 ``PlaybackOwnership._release_one``
+    同步调用 ``CameraService.release``，而后者以前是 ``with self._lock``。
+    """
+    import threading
+
+    from mihome.core.camera import CameraService
+
+    svc = CameraService()
+    svc._relays["111"] = type("Session", (), {})()
+    svc._relay_gen["111"] = 1
+
+    holding = threading.Event()
+    let_go = threading.Event()
+
+    def hold() -> None:
+        with svc._lock:
+            holding.set()
+            let_go.wait(5.0)
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    holding.wait(2.0)
+    started = time.monotonic()
+    svc.release("111")
+    took = time.monotonic() - started
+    check("锁忙时 release 立即返回", took < 0.2, f"{took:.2f}s")
+
+    # 期间用户又重开了这一路：迟到的释放必须作废，不能删掉新流。
+    svc._relay_gen["111"] = 2
+    let_go.set()
+    t.join(2.0)
+    time.sleep(0.2)
+    check("迟到的释放不删新流", "111" in svc._relays, str(svc._relays))
 
 
 if __name__ == "__main__":

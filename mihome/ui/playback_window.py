@@ -10,7 +10,7 @@
 * 播放**复用同一个观看位**：回放源和直播源是同一路流（``cam_<did>``），只是
   scheme 换成 ``xiaomipvr``。所以打开回放会掐掉正在看的直播，这是有意的。
 * 跳段**走热跳**：已经在播的时候点另一段，直接让 go2rtc 换段（实测 0.46–0.53 秒），
-  不重连、不黑屏；只有第一段（还没起流）才走完整取流。
+  不重连；画面在点下去的一刻先擦掉，不等新段第一个 IDR，免得旧段继续动。
 """
 
 from __future__ import annotations
@@ -27,6 +27,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -43,6 +46,40 @@ from .wheel_guard import SafeSlider
 
 #: 节点 payload 的类型标记
 SEG_ROLE = int(Qt.ItemDataRole.UserRole)
+
+
+class _SeekSlider(SafeSlider):
+    """回放进度条：点轨道直接跳到点击位置，不用先抓住圆点。
+
+    原生 QSlider 点轨道只走一个 pageStep（默认 10%），用户点了 38 秒的位置，
+    圆点却只挪一小格——看起来像"不能控制"。抓住圆点拖动仍走原生逻辑。
+    """
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.isEnabled():
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            style = self.style()
+            handle = style.subControlRect(
+                QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self
+            )
+            if not handle.contains(event.position().toPoint()):
+                groove = style.subControlRect(
+                    QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self
+                )
+                span = max(1, groove.width() - handle.width())
+                pos = int(event.position().x() - groove.x() - handle.width() / 2)
+                value = QStyle.sliderValueFromPosition(
+                    self.minimum(), self.maximum(), pos, span, opt.upsideDown
+                )
+                self.setValue(value)
+                # 让外层沿用"松手后跳转"那条路径，不在滑块里复制业务逻辑。
+                self.sliderPressed.emit()
+                self.sliderMoved.emit(value)
+                self.sliderReleased.emit()
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
 _WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -125,6 +162,7 @@ class PlaybackWindow(QWidget):
         palette: theme.Palette,
         *,
         accent: str = "",
+        takeover: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent, Qt.Window)
@@ -133,6 +171,9 @@ class PlaybackWindow(QWidget):
         self._p = palette
         self._did = str(getattr(node, "did", "") or "")
         self._name = str(getattr(node, "name", "") or "摄像头")
+        #: 打开这个窗口时详情页正在播直播：第一次读索引前要把那边的流和隧道收掉，
+        #: 否则设备只认一条 MISS 会话，列表请求会一直等不到回包（2026-12-03 真机）。
+        self._takeover = takeover
         self._records: list[RecordSegment] = []
         self._by_day: dict[date, list[RecordSegment]] = {}
         self._current: RecordSegment | None = None
@@ -145,8 +186,10 @@ class PlaybackWindow(QWidget):
         self._played_ok = False
         #: 索引读完的时刻（``monotonic``）。见 ``_on_loaded``：设备侧会话还没释放
         self._loaded_at = 0.0
-        #: 这一段到底能不能拖动（设备现推的流不一定支持，见 `_verify_seek`）
+        #: 进度条能不能拖。新组件支持段内 offset 热跳；旧组件只能只读。
         self._seek_ok = True
+        #: 当前取流组件支不支持段内 offset（每个窗口问一次，结果在 runtime 上缓存）
+        self._seek_cap: bool | None = None
         self._seek_target: int | None = None
         #: 本段在**播放器时间轴**上的起点。热跳不重连，播放器的 position 是从整条
         #: 会话开始算的，所以要减掉这个基线才是"本段播到第几秒"。
@@ -206,8 +249,6 @@ class PlaybackWindow(QWidget):
         # 不到（2026-12-02 用户报「最左侧似乎有个控件但看不到也交互不了」）。
         self._tree.setRootIsDecorated(False)
         self._tree.setExpandsOnDoubleClick(False)
-        self._tree.setMinimumWidth(268)
-        self._tree.setMaximumWidth(360)
         self._tree.setAnimated(True)
         self._tree.setStyleSheet(
             f"QTreeWidget{{background:{palette.card};border:1px solid {palette.border};"
@@ -224,7 +265,40 @@ class PlaybackWindow(QWidget):
         self._tree.itemExpanded.connect(self._on_expanded)
         self._tree.itemExpanded.connect(lambda item: self._set_arrow(item, True))
         self._tree.itemCollapsed.connect(lambda item: self._set_arrow(item, False))
-        body.addWidget(self._tree, 0)
+
+        # 列表区两页：读取中/失败时显示提示，读出来了才切到树。提示放在**列表
+        # 区域**而不是右侧状态行（2026-12-03 用户要求）：加载慢的时候，用户的
+        # 注意力在左侧空白区，状态行跑到右边顶部根本看不见。
+        self._list_tip_page = QWidget(self)
+        tip_box = QVBoxLayout(self._list_tip_page)
+        tip_box.setContentsMargins(12, 12, 12, 12)
+        tip_box.setSpacing(10)
+        tip_box.addStretch(1)
+        self._list_tip = QLabel("正在读取录像列表…", self._list_tip_page)
+        self._list_tip.setAlignment(Qt.AlignCenter)
+        self._list_tip.setWordWrap(True)
+        self._list_tip.setStyleSheet(f"color:{palette.text_soft};font-size:12px;")
+        tip_box.addWidget(self._list_tip, 0)
+        self._list_retry = QPushButton("重试", self._list_tip_page)
+        self._list_retry.setCursor(Qt.PointingHandCursor)
+        self._list_retry.setStyleSheet(
+            f"QPushButton{{background:{palette.card_hover};color:{palette.text};"
+            f"border:1px solid {palette.border};border-radius:6px;"
+            "padding:2px 10px;font-size:12px;}"
+            f"QPushButton:hover{{background:{palette.accent_soft};}}"
+        )
+        self._list_retry.clicked.connect(self._on_retry)
+        self._list_retry.hide()
+        tip_box.addWidget(self._list_retry, 0, Qt.AlignHCenter)
+        tip_box.addStretch(2)
+
+        self._list_stack = QStackedWidget(self)
+        self._list_stack.setMinimumWidth(268)
+        self._list_stack.setMaximumWidth(360)
+        self._list_stack.addWidget(self._tree)
+        self._list_stack.addWidget(self._list_tip_page)
+        self._list_stack.setCurrentWidget(self._list_tip_page)
+        body.addWidget(self._list_stack, 0)
 
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
@@ -232,9 +306,17 @@ class PlaybackWindow(QWidget):
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(8)
-        self._status = QLabel("正在读取录像列表…", self)
+        # 右侧状态行只放**播放**相关的话；列表读取的提示在左侧列表区。
+        self._status = QLabel("", self)
         self._status.setStyleSheet(f"color:{palette.text_soft};font-size:12px;")
         head.addWidget(self._status, 1)
+        #: 列表还在读时，4 秒后补一句"设备响应较慢"——第一次 MISS 握手最长会等
+        #: 20 秒，光写"正在读取"看起来像卡死（2026-12-03 用户报读了很久）。
+        self._load_pending = False
+        self._slow_tip = QTimer(self)
+        self._slow_tip.setSingleShot(True)
+        self._slow_tip.setInterval(4000)
+        self._slow_tip.timeout.connect(self._on_slow_load)
         self._retry = QPushButton("重试", self)
         self._retry.setCursor(Qt.PointingHandCursor)
         self._retry.setStyleSheet(
@@ -247,7 +329,9 @@ class PlaybackWindow(QWidget):
         self._retry.hide()
         head.addWidget(self._retry, 0)
         right.addLayout(head)
-        self._view = CameraView(palette, accent or palette.accent, self)
+        self._view = CameraView(
+            palette, accent or palette.accent, self, allow_popout=False
+        )
         # 详情页里这个控件是固定 220 高的（一屏要塞很多行）；独立窗口要它撑满，
         # 不然画面只占下半截、上面留一大片空白。
         self._view.set_stage_mode(True)
@@ -260,7 +344,21 @@ class PlaybackWindow(QWidget):
         self._view.finished.connect(self._on_finished)
         self._view.progress.connect(self._on_progress)
         self._view.state_changed.connect(self._on_view_state)
-        right.addWidget(self._view, 1)
+        # 没选时间段时右侧**不放播放器**：CameraView 的空态自带一个播放键，而这里
+        # 没有"播哪一段"的上下文，点下去只会让加载圈空转（2026-12-02 用户报）。
+        self._placeholder = QLabel("在左侧选择一段录像开始播放", self)
+        self._placeholder.setAlignment(Qt.AlignCenter)
+        self._placeholder.setWordWrap(True)
+        self._placeholder.setStyleSheet(
+            f"QLabel{{background:{self._view.video_bg};color:#B9C0CC;"
+            f"border:1px solid {palette.border};"
+            f"border-radius:{theme.RADIUS_SMALL}px;font-size:13px;}}"
+        )
+        self._stack = QStackedWidget(self)
+        self._stack.addWidget(self._placeholder)
+        self._stack.addWidget(self._view)
+        self._stack.setCurrentWidget(self._placeholder)
+        right.addWidget(self._stack, 1)
         right.addWidget(self._make_progress_row(), 0)
         body.addLayout(right, 1)
 
@@ -271,15 +369,15 @@ class PlaybackWindow(QWidget):
     def _make_progress_row(self) -> QWidget:
         """画面下方一行：进度条 + 「00:12 / 01:00」。
 
-        只给回放用。直播那条时长为 -1（没有终点），这一行就整块藏着——不画一根
-        永远满格的假进度条。
+        这一行**常驻**：换段时先收起再出现会闪一下，观感像卡顿。没有选段或
+        播放器还没报时长时，只是把滑杆置灰、时间写占位。
         """
         host = QWidget(self)
         row = QHBoxLayout(host)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
         p = self._p
-        self._prog = SafeSlider(Qt.Horizontal, host)
+        self._prog = _SeekSlider(Qt.Horizontal, host)
         self._prog.setRange(0, 1000)
         self._prog.setValue(0)
         self._prog.setEnabled(False)
@@ -297,13 +395,14 @@ class PlaybackWindow(QWidget):
         )
         self._prog.sliderReleased.connect(self._on_seek_released)
         row.addWidget(self._prog, 1)
-        self._time = QLabel("--:--", host)
+        self._time = QLabel("--:-- / --:--", host)
         self._time.setStyleSheet(f"color:{p.text_soft};font-size:12px;")
         self._time.setMinimumWidth(92)
         self._time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self._time, 0)
         self._prog_row = host
-        host.hide()
+        # 这一行**常驻**：换段时先收起再出现会闪一下，观感像卡顿。没有选段或
+        # 播放器还没报时长时，只是把滑杆置灰、时间写占位。
         return host
 
     @staticmethod
@@ -329,12 +428,11 @@ class PlaybackWindow(QWidget):
             return
         total = self._seg_total()
         if total <= 0:
-            self._prog_row.hide()
+            self._prog.setEnabled(False)
+            self._time.setText("--:-- / --:--")
             return
-        if not self._prog_row.isVisible():
-            self._prog_row.show()
         self._prog.setMaximum(total)
-        self._prog.setEnabled(self._seek_ok)
+        self._prog.setEnabled(self._seek_ok and self._seek_cap is True)
         if self._prog.isSliderDown():
             # 用户正按着：别把他的手指位置抢回去，只更新时间
             self._time.setText(f"{self._clock(self._prog.value())} / {self._clock(total)}")
@@ -344,29 +442,70 @@ class PlaybackWindow(QWidget):
         self._time.setText(f"{self._clock(elapsed)} / {self._clock(total)}")
 
     def _on_seek_released(self) -> None:
-        """松手：换算成播放器时间轴上的位置再 seek，1.2 秒后核对有没有跳过去。"""
+        """松手：回放流本身不可 seek，改用 go2rtc 的段内 ``offset`` 热跳。
+
+        设备协议里 0x10D 的 offset 就是段内偏移（秒），producer 原地重发一条
+        0x10D 即可，不需要断连接。旧组件没有这个参数，只能把进度条置灰。
+        """
+        seg = self._current
+        if seg is None or self._closing:
+            return
         target = int(self._prog.value())
+        total = self._seg_total()
+        if total <= 0:
+            return
+        service = camera_service()
+        if not self._seek_cap:
+            self._seek_ok = False
+            self._prog.setEnabled(False)
+            self._prog.setValue(self._elapsed())
+            self._status.setText("当前取流组件不支持段内拖动")
+            return
+        # offset 只到整秒，别越过本段末尾（那会变成不存在的起点）
+        target_sec = max(0, min(seg.duration - 1, target // 1000))
+        target = target_sec * 1000
+        if abs(target - self._elapsed()) < 1000:
+            self._prog.setValue(self._elapsed())
+            return
+        base = self._view.position()
+        if not service.jump_playback(
+            self._did, seg.start, seg.duration, offset=target_sec
+        ):
+            self._status.setText("跳转没受理，稍后再拖一次")
+            self._prog.setValue(self._elapsed())
+            return
+        self._seg_base = base - target
         self._seek_target = target
-        self._view.seek(self._seg_base + target)
+        self._view.resume_after_switch("正在跳转…")
         self._status.setText(f"跳到 {self._clock(target)}…")
-        self._seek_check.start(1200)
+        self._arm_watch(12000)
+        self._seek_check.start(1500)
+        applog.log(
+            "camera",
+            f"回放段内跳转 start={_hhmmss(seg.start)} offset={target_sec}s",
+        )
 
     def _verify_seek(self) -> None:
-        """RTSP 回放是设备**现推**的流，不保证能 seek。
+        """段内跳转的收尾：把状态行恢复成段标题，并留一条核对日志。
 
-        没有"能不能 seek"的接口可问，只能看结果：松手后位置没到目标附近，就判定
-        这一段不支持拖动，把进度条改成只读并说清怎么办——比留一根拖了没反应的条
-        诚实。
+        offset 是否被设备真正采纳，Qt 这边看不到（播放器时间轴是连续的）；
+        真机上如果画面仍从段头开始，看 go2rtc 的 ``jump first IDR dev_ts``。
         """
         target = self._seek_target
         self._seek_target = None
-        if target is None or self._closing or not self._seek_ok:
+        if target is None or self._closing:
             return
-        if abs(self._elapsed() - target) <= 2500:
-            return
-        self._seek_ok = False
-        self._prog.setEnabled(False)
-        self._status.setText("这一段不支持拖动，用左侧列表换段更快")
+        if self._view.state == CameraView.PLAYING:
+            seg = self._current
+            if seg is not None:
+                self._status.setText(
+                    f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒"
+                )
+        applog.log(
+            "camera",
+            f"回放段内跳转核对 target={self._clock(target)} "
+            f"actual={self._clock(self._elapsed())} state={self._view.state}",
+        )
 
     # -- 列表 ------------------------------------------------------------
     def reload(self) -> None:
@@ -378,9 +517,13 @@ class PlaybackWindow(QWidget):
         self._tree.clear()
         self._records = []
         self._by_day = {}
-        self._retry.hide()
+        self._list_retry.hide()
+        self._list_tip.setText("正在读取录像列表…")
+        self._list_stack.setCurrentWidget(self._list_tip_page)
         self._reset_progress()
-        self._status.setText("正在读取录像列表…")
+        self._status.setText("")
+        self._load_pending = True
+        self._slow_tip.start()
         self._load_token += 1
         threading.Thread(target=self._load_worker, args=(self._load_token,), daemon=True).start()
 
@@ -396,8 +539,20 @@ class PlaybackWindow(QWidget):
         上游已经不通），在它上面重试只会再超时一次。
         """
         service = camera_service()
+        if self._closing or token != self._load_token:
+            return
+        if self._takeover:
+            # 详情页的播放器已经停了，但 go2rtc 的 producer / 设备侧 MISS 会话
+            # 可能还活着。先把这一路流和 relay 一起收掉（relay 关闭会发
+            # MSG_CLOSE），下面 prepare_index 会用新隧道重铺，索引才读得回来。
+            self._takeover = False
+            try:
+                service.yield_device(self._did)
+            except Exception:  # noqa: BLE001 - 收尾失败也要继续尝试读
+                pass
         last = ""
         tries = 0
+        t_start = time.monotonic()
         while tries < self._ATTEMPTS:
             if self._closing or token != self._load_token:
                 return
@@ -413,21 +568,40 @@ class PlaybackWindow(QWidget):
                 except Exception:  # noqa: BLE001 - 清理失败不该拦住重试
                     pass
             tries += 1
+            t0 = time.monotonic()
             try:
                 # 光确保进程在跑不够：流本身可能已经不在了（关详情页画面时
                 # ``playbacks().release()`` 走远程会连 relay 一起关、顺手删掉这条流），
                 # 那样 go2rtc 只会回一句 "unknown stream: cam_<did>"。读索引要求流在、
                 # 而且源是 ``xiaomi://``，所以先按节点把它重新铺回去（只登记、不取流）。
                 service.prepare_index(self._client, self._node)
+                t1 = time.monotonic()
                 records = service.records(self._did)
+                t2 = time.monotonic()
             except CameraError as exc:
                 last = str(exc)
+                applog.log(
+                    "camera",
+                    f"回放读列表 第{tries}/{self._ATTEMPTS}次失败 "
+                    f"用时={time.monotonic() - t0:.1f}s 原因={last}",
+                )
                 if not retryable(exc):
                     break
                 continue
             except Exception as exc:  # noqa: BLE001 - 线程里不能把异常吞掉不报
                 last = f"{type(exc).__name__}: {exc}"
+                applog.log(
+                    "camera",
+                    f"回放读列表 第{tries}/{self._ATTEMPTS}次异常 "
+                    f"用时={time.monotonic() - t0:.1f}s 原因={last}",
+                )
                 continue
+            applog.log(
+                "camera",
+                f"回放读列表 成功 第{tries}/{self._ATTEMPTS}次 "
+                f"prepare={t1 - t0:.1f}s records={t2 - t1:.1f}s "
+                f"段数={len(records)} 总用时={time.monotonic() - t_start:.1f}s",
+            )
             # 读完索引**必须换一条新隧道**（2026-12-02 深夜实测）：
             # 读索引用的是 relay 上的一条 UDP 会话，而 relay 只有一个"回给谁"的
             # 槽位（记住最后说话的那个 127.0.0.1 端口），补丁里的 ``Records``
@@ -445,21 +619,33 @@ class PlaybackWindow(QWidget):
             return
         if tries > 1:
             last = f"{last}（已自动重试 {tries} 次）"
+        applog.log(
+            "camera",
+            f"回放读列表 放弃 用时={time.monotonic() - t_start:.1f}s "
+            f"次数={tries} 原因={last}",
+        )
         self._loaded.emit(token, None, last)
+
+    def _on_slow_load(self) -> None:
+        """读了 4 秒还没回来：补一句"设备响应较慢"，别让状态行看着像卡死。"""
+        if self._load_pending and not self._closing:
+            self._list_tip.setText("正在读取录像列表…（设备响应较慢，继续等待）")
 
     def _on_note(self, token: int, text: str) -> None:
         if self._closing or token != self._load_token:
             return
-        self._status.setText(text)
+        self._list_tip.setText(text)
 
     def _on_loaded(self, token: int, records: object, error: str) -> None:
         if self._closing or token != self._load_token:
             return
+        self._load_pending = False
+        self._slow_tip.stop()
         if error:
-            self._status.setText(f"读取失败：{error}")
-            self._retry.show()
+            self._list_tip.setText(f"读取失败：{error}")
+            self._list_retry.show()
             return
-        self._retry.hide()
+        self._list_retry.hide()
         items = records if isinstance(records, list) else []
         self._records = items
         # 读完索引的那一刻，设备上还留着一条刚用过的 MISS 会话：补丁里的
@@ -470,7 +656,7 @@ class PlaybackWindow(QWidget):
         # 最短间隔，别去撞那个窗口。
         self._loaded_at = time.monotonic()
         if not items:
-            self._status.setText("没有找到录像（确认存储卡已插好、有录像）")
+            self._list_tip.setText("没有找到录像（确认存储卡已插好、有录像）")
             return
         for seg in items:
             day = datetime.fromtimestamp(seg.start).date()
@@ -484,6 +670,7 @@ class PlaybackWindow(QWidget):
             top.setData(0, SEG_ROLE, self._make_payload("day", day, label))
             top.setToolTip(0, "点击展开／收起这一天")
             self._tree.addTopLevelItem(top)
+        self._list_stack.setCurrentWidget(self._tree)
         self._status.setText(f"{len(items)} 段录像 · 点任意一段开始播放")
 
     @staticmethod
@@ -547,16 +734,20 @@ class PlaybackWindow(QWidget):
     def _play(self, seg: RecordSegment) -> None:
         if self._closing:
             return
+        # 从占位提示切到真正的播放器（第一次选段时）
+        self._stack.setCurrentWidget(self._view)
         self._current = seg
         self._open_tries = 0
         self._played_ok = False
         self._reset_progress()
         self._retry.hide()
         self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒")
+        service = camera_service()
+        # 每个窗口问一次组件能力：旧组件没有 offset，进度条只读（结果在 runtime 缓存）
+        self._seek_cap = service.seek_supported(self._did)
         # 已经在放回放（不管是 PLAYING 还是卡在 LOADING / 出错）：让 producer 原地
         # 换段，别 DELETE+PUT 重起一条。重起等于新开一条 MISS 会话，而设备同一时刻
         # 只认一条 —— 新的一条就一直在初连上等到超时，真机上表现成"一直在加载"。
-        service = camera_service()
         if (
             self._view.state in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED)
             or service.is_playback(self._did)
@@ -564,19 +755,42 @@ class PlaybackWindow(QWidget):
             base = self._view.position()
             if service.jump_playback(self._did, seg.start, seg.duration):
                 self._seg_base = base
+                applog.log(
+                    "camera",
+                    f"回放换段 start={_hhmmss(seg.start)} jump=ok "
+                    f"state={self._view.state}",
+                )
+                # 点下去就擦掉上一段的画面，并**把暂停的播放器重新拉起来**：
+                # 热跳只换了 producer，QMediaPlayer 还停在 PAUSED 的话新帧不会
+                # 被消费；顺手收回 LOADING，避免播放键和"正在切换"叠在一起。
+                self._view.resume_after_switch("正在切换…")
                 # **别在这里置 ``_played_ok``**：热跳只是"换段请求被受理"，
                 # 画面还没出来。置了的话首帧看门狗超时后就不再自动重铺源了。
                 self._arm_watch(15000)
                 return
-        self._open_tries = 0
-        # 刚读完索引就点：设备上那条会话还没释放（见 ``_on_loaded``），等一会儿
-        # 再拨，比拨失败再重试快——重试一次要 1.5 秒起，而且中间界面写着"没连上"。
+            applog.log(
+                "camera",
+                f"回放换段 start={_hhmmss(seg.start)} jump=fail state={self._view.state}",
+            )
+        # 热跳接不上（producer 真没了）才落回完整取流：先把画面停在加载态，
+        # 否则播放器空态的播放键会留在那里，点了也没有对应的段。
+        # 注意：这个判断要在 `show_progress` 之前做——它一调，状态就变成 LOADING 了。
         wait = self._SESSION_SETTLE - (time.monotonic() - self._loaded_at)
-        if wait > 0 and self._view.state not in (
+        settle = wait > 0 and self._view.state not in (
             CameraView.PLAYING,
             CameraView.PAUSED,
             CameraView.LOADING,
-        ):
+        )
+        applog.log(
+            "camera",
+            f"回放起播 start={_hhmmss(seg.start)} state={self._view.state} "
+            f"wait={max(0.0, wait):.1f}s",
+        )
+        self._view.show_progress("正在打开…")
+        self._open_tries = 0
+        # 刚读完索引就点：设备上那条会话还没释放（见 ``_on_loaded``），等一会儿
+        # 再拨，比拨失败再重试快——重试一次要 1.5 秒起，而且中间界面写着"没连上"。
+        if settle:
             self._status.setText(f"{_hhmmss(seg.start)} 正在打开…")
             self._arm_watch(30000 + int(wait * 1000))
             QTimer.singleShot(int(wait * 1000), lambda s=seg: self._reopen(s))
@@ -614,6 +828,11 @@ class PlaybackWindow(QWidget):
             return
         self._open_tries += 1
         delay = self._OPEN_DELAYS[min(self._open_tries - 1, len(self._OPEN_DELAYS) - 1)]
+        applog.log(
+            "camera",
+            f"回放起播重试 start={_hhmmss(seg.start)} "
+            f"{self._open_tries}/{self._OPEN_ATTEMPTS} state={self._view.state}",
+        )
         self._status.setText(
             f"没连上，正在重试（{self._open_tries + 1}/{self._OPEN_ATTEMPTS + 1}）…"
         )
@@ -643,8 +862,9 @@ class PlaybackWindow(QWidget):
         # 唯一能定位到"哪一步断"的证据（界面上那几个字永远是 FFmpeg 的套话）。
         applog.log(
             "camera",
-            f"回放打不开 start={_hhmmss(seg.start)} 原因={reason or '(没说)'} "
-            f"go2rtc={tail or '(空)'}",
+            f"回放打不开 start={_hhmmss(seg.start)} state={self._view.state} "
+            f"tries={self._open_tries}/{self._OPEN_ATTEMPTS} played={self._played_ok} "
+            f"原因={reason or '(没说)'} go2rtc={tail or '(空)'}",
         )
         if reason:
             self._status.setText(f"画面没出来（{reason}）")
@@ -719,10 +939,13 @@ class PlaybackWindow(QWidget):
         self._seek_check.stop()
         self._prog.setValue(0)
         self._prog.setEnabled(False)
-        self._prog_row.hide()
-        self._time.setText("--:--")
+        self._time.setText("--:-- / --:--")
 
     def _open_worker(self, token: int, seg: RecordSegment, fresh: bool = False) -> None:
+        # 排队等锁之前先看一次：用户可能已经点了别的段，旧 worker 连换隧道
+        # 这一步都不该再做（换隧道会把新段刚要用的 relay 一起关掉）。
+        if self._closing or token != self._token:
+            return
         service = camera_service()
         if fresh:
             # 换隧道必须在后台做（要拿取流服务锁）。半死的 relay 上重铺一万次
@@ -736,6 +959,10 @@ class PlaybackWindow(QWidget):
                 self._client,
                 self._node,
                 playback=(seg.start, seg.duration),
+                # 用户接连点段时可能有多个 worker 排队等取流锁；真正动手前再
+                # 确认一次 token，别让旧段的 worker 在新段起播之后把源改回去
+                # （那会直接掐断新段的 RTSP 连接）。
+                guard=lambda: not self._closing and token == self._token,
             )
         except CameraError as exc:
             self._opened.emit(token, "", str(exc))
@@ -810,22 +1037,24 @@ class PlaybackWindow(QWidget):
         except RuntimeError:
             pass
         if self._did:
-            # **绝不能在这里同步调 ``set_live``**：它要拿取流服务锁，而此刻后台的
+            # **绝不能在这里同步调取流服务**：它要拿锁，而此刻后台的
             # ``_open_worker`` 很可能正握着那把锁做 relay 握手（正常 2–4 秒，不通
             # 时 20 秒）。在 ``closeEvent`` 里等锁 = 主线程冻结，窗口关不掉、整个
-            # 程序像死机（2026-12-02 真机：列表加载中点关闭直接卡死，最后只能杀
-            # 进程）。丢给后台线程，关闭路径上一步都不等。
-            threading.Thread(
-                target=self._restore_live, args=(self._did,), daemon=True
-            ).start()
+            # 程序像死机（2026-12-02 真机）。丢给后台线程，关闭路径上一步都不等。
+            threading.Thread(target=self._restore_live, daemon=True).start()
         super().closeEvent(event)
         self.closed.emit()
 
-    @staticmethod
-    def _restore_live(did: str) -> None:
-        """把这一路换回直播源（后台线程；失败也不影响退出）。"""
+    def _restore_live(self) -> None:
+        """回放窗口关了：拆掉回放遗留的隧道，让下一次 open 用新隧道起直播。
+
+        不能只把源换回 ``xiaomi://``（``set_live``）：回放 producer 结束时设备侧的
+        MISS 会话不会立刻释放，复用同一条中继隧道去拨直播会被设备当成"还有一条
+        在推"，Qt 只能报 ``Invalid data found``（2026-12-03 真机日志）。关隧道会
+        由 relay 发 MSG_CLOSE，设备立刻放掉旧会话；直播源由详情页紧接着的
+        ``open()`` 在新隧道上重建，这里不重复付握手时间。
+        """
         try:
-            # 换回直播源：流名不变、观看位不变，下次进详情页直接能用。
-            camera_service().set_live(did)
+            camera_service().leave_playback(self._did)
         except Exception:  # noqa: BLE001 - 关窗收尾失败不该拦住退出
             pass

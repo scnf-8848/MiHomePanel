@@ -1,0 +1,88 @@
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 23ed1e8..6f41263 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -207,6 +207,12 @@ func headBytes(b []byte, n int) []byte {
+ // 只对已经在跑的回放 producer 有效；没有 producer 时由调用方先换源再连。
+ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+ 	query := r.URL.Query()
++	// 能力探测：新构建返回 seek=true；旧构建会因为没有 start 而回 ok=false。
++	// 程序据此决定进度条能不能拖，避免旧组件把"段内跳转"当成"从段头重播"。
++	if query.Get("probe") != "" {
++		api.ResponseJSON(w, map[string]any{"ok": true, "seek": true})
++		return
++	}
+ 	name := query.Get("name")
+ 	start, err := strconv.ParseInt(query.Get("start"), 10, 64)
+ 	if err != nil || start <= 0 {
+@@ -217,6 +223,13 @@ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+ 	if dur <= 0 {
+ 		dur = 60
+ 	}
++	offset, _ := strconv.Atoi(query.Get("offset"))
++	if offset < 0 {
++		offset = 0
++	}
++	if int64(offset) >= dur {
++		offset = int(dur - 1)
++	}
+ 
+ 	stream := streams.Get(name)
+ 	if stream == nil {
+@@ -229,12 +242,12 @@ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	t0 := time.Now().UnixMilli()
+-	if err = prod.Jump(start, dur); err != nil {
++	if err = prod.Jump(start, dur, offset); err != nil {
+ 		api.ResponseJSON(w, map[string]any{"ok": false, "error": err.Error()})
+ 		return
+ 	}
+ 
+-	api.ResponseJSON(w, map[string]any{"ok": true, "start": start, "at": t0})
++	api.ResponseJSON(w, map[string]any{"ok": true, "start": start, "offset": offset, "at": t0})
+ }
+ 
+ 
+diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
+index d18a093..207d8b1 100644
+--- a/pkg/xiaomi/miss/producer.go
++++ b/pkg/xiaomi/miss/producer.go
+@@ -27,6 +27,7 @@ type Producer struct {
+ 
+ type jumpReq struct {
+ 	start, dur int64
++	offset     int
+ }
+ 
+ func Dial(rawURL string) (core.Producer, error) {
+@@ -206,7 +207,7 @@ func (p *Producer) Start() error {
+ 		select {
+ 		case req := <-p.jump:
+ 			p.sess++
+-			if err := p.client.Playback(req.start, req.start+req.dur, 0, 1, p.sess, false); err != nil {
++			if err := p.client.Playback(req.start, req.start+req.dur, req.offset, 1, p.sess, false); err != nil {
+ 				return err
+ 			}
+ 			// 设备收到新的 0x10D 后，通道里还会先到几个上一段的 P 帧。
+@@ -215,7 +216,7 @@ func (p *Producer) Start() error {
+ 			awaitIDR = true
+ 			needBase = true
+ 			log.Debug().Int64("start", req.start).Int64("dur", req.dur).
+-				Msg("[xiaomi] jump")
++				Int("offset", req.offset).Msg("[xiaomi] jump")
+ 		default:
+ 		}
+ 
+@@ -305,9 +306,9 @@ func (p *Producer) Start() error {
+ 
+ // Jump 请求换一段回放（热跳）。非阻塞：上一个跳段还没落地时再点会被丢弃，
+ // 由调用方决定要不要提示（正常人手点击的间隔远大于一次换段）。
+-func (p *Producer) Jump(start, dur int64) error {
++func (p *Producer) Jump(start, dur int64, offset int) error {
+ 	select {
+-	case p.jump <- jumpReq{start, dur}:
++	case p.jump <- jumpReq{start, dur, offset}:
+ 		return nil
+ 	default:
+ 		return fmt.Errorf("xiaomi: jump busy")

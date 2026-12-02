@@ -64,7 +64,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
 from ..core import applog, timing
-from . import theme
+from . import theme, tooltip
 from .widgets import draw_text
 
 # **默认关掉硬件解码**，这一步必须在 QMediaPlayer 之前执行（模块导入期）。
@@ -373,6 +373,7 @@ class CameraView(QWidget):
         parent: QWidget | None = None,
         *,
         compact: bool = False,
+        allow_popout: bool = True,
     ) -> None:
         super().__init__(parent)
         self._p = palette
@@ -462,22 +463,33 @@ class CameraView(QWidget):
         self._pause_btn.clicked.connect(self.toggle)
         self._pause_btn.hide()
 
-        # 详情页右下角的"独立窗口"键。墙面卡不加（compact）。
+        # 详情页右下角的"独立窗口"键。墙面卡不加（compact）；回放窗口不传
+        # （allow_popout=False，那里没有"详情页"可回，按钮只会误导）。
         self._pop_btn: _RoundButton | None = None
-        if not self._compact:
+        if not self._compact and allow_popout:
             self._pop_btn = _RoundButton(self, side, 110)
             self._pop_btn.set_popout_icon()
-            self._pop_btn.setToolTip("在独立窗口中播放")
             self._pop_btn.clicked.connect(self._request_popout)
             self._pop_btn.hide()
 
         # 右下角喇叭：只在流里真有音轨时出现。卡片墙也放一个——卡片上的画面同样会
-        # 出声，没有关掉的地方就只能去关系统音量了。
+        # 出声，没有关掉的地方就只能去关系统音量。
         self._mute_btn = _RoundButton(self, side, 110)
         self._mute_btn.set_mute_icon(self._muted)
-        self._mute_btn.setToolTip("取消静音" if self._muted else "静音")
         self._mute_btn.clicked.connect(self.toggle_mute)
         self._mute_btn.hide()
+
+        # 悬停提示走项目自绘气泡（``ui/tooltip.py``），不用 ``setToolTip``：
+        # 原生 QToolTip 的方底圆角在 Windows 上盖不住四角，和别处不一致。
+        # provider 是惰性的，静音/承载面变了不用重新注册。
+        if self._pop_btn is not None:
+            tooltip.watch(
+                self._pop_btn,
+                lambda: "收回详情页" if self._staged else "在独立窗口中播放",
+            )
+        tooltip.watch(
+            self._mute_btn, lambda: "取消静音" if self._muted else "静音"
+        )
 
         # 错误态的重试按钮，文案型
         self._btn = QPushButton("重试", self)
@@ -623,7 +635,6 @@ class CameraView(QWidget):
             self._pop_btn.setVisible(row)
         self._mute_btn.setVisible(row and has_audio)
         self._mute_btn.set_mute_icon(self._muted)
-        self._mute_btn.setToolTip("取消静音" if self._muted else "静音")
         self._place_buttons()
         self.setCursor(Qt.PointingHandCursor if waiting else Qt.ArrowCursor)
 
@@ -646,8 +657,7 @@ class CameraView(QWidget):
             self.setMaximumHeight(16777215)
             self.setFixedHeight(220)
             self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        if self._pop_btn is not None:
-            self._pop_btn.setToolTip("收回详情页" if staged else "在独立窗口中播放")
+        # 按钮的提示文字由 ``tooltip.watch`` 的 provider 惰性读取，这里不用改。
         self._refresh_buttons()
         self._place_buttons()
 
@@ -1149,6 +1159,28 @@ class CameraView(QWidget):
         self._sub = ""
         self.setToolTip(message)
         self._set_state(CameraView.ERROR)
+        self.update()
+
+    def resume_after_switch(self, hint: str = "加载中…") -> None:
+        """换段热跳后让播放器继续吃帧，并回到加载态。
+
+        go2rtc 换的是 producer，``QMediaPlayer`` 自己不会知道；用户先按了暂停的话，
+        不主动 ``play()`` 就永远等不到新帧（2026-12-03 用户报：暂停后切段卡住）。
+        同时把状态收回 ``LOADING``：``PAUSED`` 时空态播放键会和"正在切换"文字叠在
+        一起，观感就是一圈加载和播放键重着。
+        """
+        self._image = None
+        self._hint = hint
+        self._sub = ""
+        self._progress = 0.0
+        self._idle.stop()
+        self._clock.start()
+        if self._player is not None:
+            self._player.play()
+        if self._side_player is not None:
+            self._side_player.play()
+        self._stopping = False
+        self._set_state(CameraView.LOADING)
         self.update()
 
     def show_progress(self, hint: str, sub: str = "") -> None:
@@ -1771,6 +1803,8 @@ class PlaybackOwnership:
         if session.did:
             from ..core.camera import shared as camera_service
 
+            # 这里常在 UI 线程（关窗、切页面）：``release`` 已改成非阻塞，锁忙时
+            # 会转后台延迟释放，不会把主线程卡在 relay 握手/读索引上。
             camera_service().release(session.did)
         self._notify_finished()
         return True

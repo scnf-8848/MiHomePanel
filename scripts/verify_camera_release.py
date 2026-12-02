@@ -80,7 +80,7 @@ class FakeRuntime:
         return f"cam_{did}" in self.live
 
     def is_playback(self, did: str) -> bool:
-        return False
+        return did in getattr(self, "pvr", set())
 
     def set_source(self, src: CameraSource, *, playback: tuple[int, int] | None = None) -> str:
         self.puts.append(src)
@@ -195,6 +195,26 @@ def main() -> int:
     check("立刻关了", target.closed)
     check("流也删了", runtime_r.drops == [NODE.did], str(runtime_r.drops))
     check("不留闲置定时器", NODE.did not in svc_r._idle_relays)
+
+    print("\n1d) leave_playback：回放源才拆隧道（直播源不动）")
+    runtime_p = FakeRuntime([remote_source()])
+    runtime_p.pvr = {NODE.did}
+    svc_p = make_service(runtime_p)
+    playing = FakeSession()
+    svc_p._relays[NODE.did] = playing
+    switched = svc_p.leave_playback(NODE.did)
+    check("回放源会拆", switched)
+    check("流删了", runtime_p.drops == [NODE.did], str(runtime_p.drops))
+    check("隧道立刻关了", playing.closed)
+    check("不留闲置定时器", NODE.did not in svc_p._idle_relays)
+
+    runtime_l = FakeRuntime([remote_source()])
+    svc_l = make_service(runtime_l)
+    living = FakeSession()
+    svc_l._relays[NODE.did] = living
+    not_switched = svc_l.leave_playback(NODE.did)
+    check("直播源不拆", not not_switched and not living.closed and runtime_l.drops == [],
+          str(runtime_l.drops))
 
     print("\n2) 还有别的画面在看：照样只删自己那条，不重启")
     runtime2 = FakeRuntime([remote_source(), remote_source(NODE2.did, NODE2.name)])

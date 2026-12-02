@@ -59,14 +59,25 @@ def main() -> None:
     # 3. 从卡片墙接续的在播画面照旧：adopt_playing_camera 还在（用户点过播放）
     check("接续入口还在", callable(getattr(DetailDialog, "adopt_playing_camera", None)), True)
 
-    # 4. 关回放窗口：只有"打开前在播"才自动接回来
+    # 4. 关回放窗口：一律不自动播直播（2026-12-03 用户要求）
     close_src = inspect.getsource(DetailDialog._on_playback_closed)
-    check("回放关闭看前置状态", "_cam_resume_after_playback" in close_src, True)
+    check("回放关闭不自动播直播",
+          "_start_camera" not in close_src and "_cam_resume" not in close_src, True)
+    check("回放关闭收回空态", "show_idle()" in close_src, True)
     open_src = inspect.getsource(DetailDialog._open_playback)
     check("打开回放时记下在播状态",
-          "_cam_resume_after_playback = bool(self._cam_live)" in open_src, True)
+          "was_live = bool(self._cam_live or self._cam_job is not None)" in open_src, True)
     check("打开回放不 release（不拆 relay）",
           "playbacks().release(" not in open_src, True)
+    check("打开回放先取消旧播放意图",
+          "self._cam_job_token = 0" in open_src
+          and "self._cam_wants_play = False" in open_src
+          and 'self._cam_url = ""' in open_src, True)
+    collect_src = inspect.getsource(DetailDialog._collect_camera)
+    check("取消的取流结果不留地址",
+          "if not play:" in collect_src and 'self._cam_url = ""' in collect_src, True)
+    check("打开回放把手交给窗口收设备",
+          "takeover=was_live" in open_src, True)
 
     # 5. 偏好层：预热字段与取流方式都已删（2026-12-02 起只走远程中继）
     prefs = Prefs(_TMP / "prefs.json")

@@ -683,10 +683,41 @@ Qt 自带的 branch 指示器（那个小三角）会被**item 背景盖住**—
   `-1`，拿它画进度条会永远不显示。
 - 进度要减掉 `_seg_base`：热跳不换 RTSP 会话，`position` 是从整条会话开始累计的，
   不减基线就会显示成"第 8 分钟 / 共 1 分钟"。
-- 拖动走 `CameraView.seek()` → `QMediaPlayer.setPosition()`，**1.2 秒后核对**位置有
-  没有到目标附近；没到就判定这一段不支持拖动（设备是现推的流，本来就可能不可
-  seek），把滑杆改成只读并提示"用左侧列表换段更快"——不留一根拖了没反应的条。
-- 滑杆用 `SafeSlider`（滚轮只滚页面，不悄悄改进度）。
+- 拖动**不再走 `QMediaPlayer.setPosition()`（2026-12-03 改）**：真机日志证实 RTSP 源不可
+  seek（`Cannot set loops for non-seekable source`），`position` 只会照旧往前走。现在改走
+  go2rtc 的段内 `offset` 热跳：`POST /api/xiaomi/playback?...&offset=<秒>` 让 producer
+  原地重发一条 0x10D（`go2rtc-playback-seek.patch`），不换会话、不重连。
+- 旧版（2026-12-02）的"1.2 秒后核对位置、没到就判定不支持"已作废：它面对不可 seek 的
+  流永远会失败，只会把滑杆永久置灰。现在改为启动时用 `probe=1` 探测组件能力：旧组件
+  明确提示"当前取流组件不支持段内拖动"，新组件才允许拖。
+- 未选时间段时右侧**不显示播放器**：占位提示"在左侧选择一段录像开始播放"，进度行仍
+  保留但置灰。以前 CameraView 空态自带播放键，点下去没有段可播，只会一直加载
+  （2026-12-03 用户报）。
+- 进度行**常驻**：换段时不再 hide/show，避免进度条消失—出现的闪烁。
+- 滑杆用 `_SeekSlider`（继承 `SafeSlider`：滚轮只滚页面，不悄悄改进度）。**点轨道
+  任意位置直接跳到该处**，不用先抓住圆点；抓圆点拖动仍走原生逻辑（2026-12-03 用户要求）。
+- 回放窗口的 `CameraView` 传 `allow_popout=False`：右下角不再出现"收回详情页"，
+  那里没有详情页可回。摄像头右下角按钮的悬停提示统一走 `ui/tooltip.py` 自绘气泡，
+  不再用原生 `setToolTip`（原生方底圆角在 Windows 上盖不住四个角）。
+- 暂停中换段/拖动进度：热跳只换 producer，`QMediaPlayer` 还停在 `PAUSED`。
+  现在换段后调 `resume_after_switch()` 主动 `play()` 并收回 `LOADING`——用户点
+  一个时间段就一定会自动播，暂停键不会把下一段留在"加载中 + 播放键"叠着的状态
+  （2026-12-03 用户报）。
+- 列表读取每轮都打 `回放读列表 第N次 … prepare=… records=…` 到 `camera.log`；
+  第一次 MISS 握手最长等 20 秒，4 秒还没回来时状态行会补一句"设备响应较慢"。
+
+**关闭回放窗口后详情页要回空态（2026-12-03 用户报黑屏）**：打开回放时详情页被 `stop()`
+了，状态停在 `STOPPED`（既没有播放键也没有重试键）。关窗后无条件 `show_idle()`；如果
+打开前正在看直播，再清掉旧地址重新 `open()`，由 `_open` 确保源已切回直播。
+
+**关闭回放窗口的换源请求必须幂等（2026-12-03 日志定位）**：`_restore_live` 在后台线程
+等锁，可能在新一轮回放起播之后才执行；无条件 DELETE+PUT 会掐断正在播的 RTSP 连接
+（Qt 只报 `Demuxing failed -10054`，go2rtc 侧没有错误行）。现在关窗只调
+`CameraService.leave_playback(did)`：**只在仍是回放源时**才删流 + 关掉这条隧道
+（relay 关闭会发 MSG_CLOSE，设备立刻放掉回放会话）。换回直播由随后详情页的
+`open()` 在新隧道上重建；`_open` 自身也加了同样的判断——只要这一路还是回放源，
+`playback=None` 的取址会先换隧道再 PUT 直播，保证"谁先拿到锁"都不影响结果。
+旧 worker 在 `service.open` 前还会用 token guard 再确认一次，避免把源改回旧段。
 
 **读索引前必须让出直播（2026-12-02 真机踩到的坑）**：设备同一时刻只认**一条** MISS
 会话。直播正推着的时候另开一条去读索引，设备干脆不回包——实测卡满 20 秒，界面只剩
@@ -728,10 +759,14 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
 用户报"点了一段，一直转圈播不出来"，界面停在「正在打开…」+「正在重新连接…」。三处
 一起改的，缺一条都会复现：
 
-1. **打开回放窗口不再 `playbacks().release()`**：那会连 relay 一起关，而窗口一开就要
-   用 relay 读索引——等于"刚拆掉马上重建"，白付 2–4 秒，还常撞上设备没断干净的空隙。
-   现在只 `self._camera.stop()` + `playbacks().forget()`：播放器停了，go2rtc 的消费者
-   没了，设备那条 MISS 会话自己散。relay 只用来**读索引**，读完立刻换新一条（见下面第 2 点）。
+1. **打开回放窗口前先彻底让出设备（2026-12-03 修正）**：只 `self._camera.stop()` +
+   `playbacks().forget()` 不够——播放器停了，go2rtc 的 live producer 和设备侧 MISS
+   会话不一定马上散，直接读索引会 20–45 秒零响应。现在详情页还会取消所有在途的
+   播放意图（`_cam_wants_play` / `_cam_job_token` / 轮询 / 看门狗），并在传
+   `takeover=was_live` 给窗口；窗口的 `_load_worker` 在第一次读之前调用
+   `CameraService.yield_device(did)`：删流 + 关 relay（发 MSG_CLOSE），设备立刻
+   放掉会话，`prepare_index` 再用新隧道重铺。详情页本来就没在播时不走这一步，
+   读索引仍是 1–2 秒。
 2. **换段优先热跳，不看播放器状态**：原来只在 `PLAYING/LOADING/PAUSED` 时走
    `jump_playback`，其余情况走 `open()`，而 `open()` 是 `set_source` = DELETE + PUT =
    **新开一条 MISS 会话**。设备同一时刻只认一条，新那条就一直卡在初连上直到超时。
@@ -797,13 +832,15 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
 像死机，最后只能杀进程（现场留下一个孤儿 `go2rtc.exe`：`runtime.json` 里的 pid 还在
 监听 1984/8554，程序却没了）。
 
-- `set_live` 甩到 daemon 线程（`PlaybackWindow._restore_live`），关闭路径一步都不等；
-  `verify_playback_window.py` 用"让 set_live 睡 1 秒，量 `close()` 耗时 < 0.5 秒"钉住。
+- `set_live` 甩到 daemon 线程（`PlaybackWindow._restore_live`，2026-12-03 起换成
+  `leave_playback`），关闭路径一步都不等；
+  `verify_playback_window.py` 用"让收尾动作睡 1 秒，量 `close()` 耗时 < 0.5 秒"钉住。
 - 同一条道理：`_retry_open` 的 `reset_relay` 也搬进后台（`_open_worker(..., fresh=True)`），
   主线程只排 `QTimer`。
-- **红线**：主线程（尤其 `closeEvent` / 按钮回调）不许调任何拿 `CameraService._lock`
-  的方法——`open` / `release` / `reset_relay` / `records` / `prepare_index` / `set_live`。
-  这些只允许出现在工作线程里。`shutdown()` 已改成 `acquire(timeout=2.0)`：拿不到就只
+- **红线**：主线程（尤其 `closeEvent` / 按钮回调）不许调可能长时间持锁的方法——
+  `open` / `reset_relay` / `records` / `prepare_index` / `set_live`。这些都只允许出现在
+  工作线程里。`release()` 例外：2026-12-03 起它保证不阻塞（锁忙转后台延迟释放），
+  UI 线程可以安全调用。`shutdown()` 已改成 `acquire(timeout=2.0)`：拿不到就只
   收 go2rtc 子进程、跳过 relay（进程都要没了，socket 交给 OS），免得从托盘退出时"点了
   没反应"。
 
@@ -829,10 +866,91 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
 48 项）、`scripts/verify_playback_window.py`
 （三级懒加载 / 点行展开与箭头 / 点段走 open / 在播与"已是回放源"都走热跳 / 首帧看门狗 /
 重试重播这一段 / 失败自动重试 / 离线不重试 / **读完索引就换隧道** / 看门狗先自动换隧道 /
-**关窗不等锁（set_live 甩到后台）** / 起播失败自动换隧道重铺源 / 重试用完说真原因，49 项）、
+**关窗不等锁（set_live 甩到后台）** / 起播失败自动换隧道重铺源 / 重试用完说真原因 /
+**列表提示在列表区** / **加载中关窗不卡** / **锁忙时 release 立即返回**，66 项）、
 `scripts/verify_camera_release.py`（流立刻删、relay 闲置到期才关、期间重开复用）、
 `scripts/verify_camera_autoplay.py`（详情页不自动起流）。
 真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
+
+**加载慢时关窗又卡死：锁还是被长操作占着（2026-12-03 真机第二次）**：
+`closeEvent` 里的 `set_live` 早就甩到后台了，但卡死换了个入口——后台加载线程的
+`records()` 仍然 `with self._lock: return rt.records(did)`，读索引最长 20 秒；与此同时
+UI 线程（关窗后的详情页恢复、`playbacks().claim()`）走 `PlaybackOwnership._release_one`
+同步调 `CameraService.release()`，在 `with self._lock` 上干等。窗口关掉了，主线程冻住。
+
+- `CameraService.records()`：全局锁只包住 `rt.detach(did)` 那一下（27 ms），真正的
+  `rt.records()` 放到锁外，用每设备一条 `_index_locks[did]` 串行（设备仍只认一条 MISS）。
+- `CameraService.prepare_index()`：锁内只做"流在且是直播源"的快速判断，`open()` 放到锁外
+  调用（`open()` 自己仍持锁串行化握手，但不再叠一层）。
+- `CameraService.release(did)`：改成**非阻塞**——`acquire(blocking=False)` 拿不到锁就丢给
+  daemon 线程等，60 秒超时。`__init__` 新增 `_relay_gen`，每次 `open()` 递增；延迟释放
+  前比对编号，期间用户重开过就作废，避免迟到的 DELETE 删掉刚建好的新流。
+  UI 线程从此可以安全调用 `release()`。
+- 回放窗口左侧改成 `QStackedWidget`：读取中 / 响应慢 / 重试中 / 失败 / 无录像的提示都在
+  **左侧列表区**（`_list_tip`，失败时带 `_list_retry`），右侧 `_status` 只放播放状态与
+  段数摘要。加载慢时用户的注意力在左侧空白区，提示跑到右侧顶部根本看不见。
+- 回归：`verify_playback_window.py` 新增"加载中关窗 < 1 秒"（让假 `records` 睡 3 秒）与
+  "锁忙时 release 立即返回、迟到释放不删新流"。
+
+**关掉回放窗口后直播播不出来：回放会话没释放，直播复用了同一条隧道（2026-12-03 日志）**。
+`camera.log` 里 01:00–01:01 在回放（多次 `jump=ok`），01:01:29 / 01:01:55 的
+`qt.log` 连续两次 `Could not open media. FFmpeg error description: Invalid data found`，
+紧接着 01:02:25 读列表 45 秒超时。设备侧轮询一直正常（`poll_health.log`），所以不是离线，
+而是**回放留下的 MISS 会话没被放掉**：只把 go2rtc 的源换回 `xiaomi://` 仍在同一条
+relay 隧道上，设备会把新连接当成"还有一条在推"，直播拨号失败；再叠一条读索引请求，
+设备干脆不回包。
+
+- `CameraService.leave_playback(did)`：关窗时若仍是回放源，`drop_source` + 关隧道
+  （发 MSG_CLOSE），不再复用旧隧道。
+- `_open(...)`：`playback=None` 且这一路还是回放源时，先删流 + 换新隧道再 PUT 直播。
+  这样详情页 `open()` 与关窗收尾线程谁先拿到锁都得到同一个结果。
+- 读索引同理受益：`prepare_index()` 从回放源切回直播时也会换隧道，避免再次出现
+  45 秒零响应。
+- 回归：`verify_camera_release.py` 新增 `leave_playback`（回放源拆隧道、直播源不动）；
+  `verify_playback_window.py` 关窗用例改为检查 `leave_playback`。
+
+**两个播放器的互锁：同一时刻只允许一处持有设备（2026-12-03 真机）**。用户报
+"详情页播着直播时打开回放，列表读不出来；不播直播直接开回放就很快"。日志里能看到
+`unknown stream` 与 45 秒超时交替出现：详情页在途的 `open()` / 失败后的 `release()`
+还在改流，和回放窗口的读索引互相踩。现在的规则：
+
+- **进入回放**：详情页先取消所有在途播放意图（`_cam_wants_play` / `_cam_job_token`
+  / `_cam_poll` / `_cam_watchdog`），`CameraService.open(..., guard=...)` 会在锁内
+  再确认一次，被取消的任务不会动手；正在播时才把 `takeover=was_live` 交给窗口，
+  窗口读索引前 `yield_device(did)` 删流 + 关隧道。没在播时保留 relay，读得快。
+- **退出回放**：窗口后台 `leave_playback(did)` 删回放流 + 关隧道；详情页只把画面
+  收回空态，**不再自动播直播**（2026-12-03 用户要求，不论打开回放前是否在播）。
+  用户点播放时 `open()` 会在新隧道上重建直播源。
+- 失败路径的 `release()` 在 `kind == "cancelled"` 时跳过：guard 取消发生在真正动
+  relay 之前，这时去 release 会删掉别的承载面正在用的流。
+- 同一时刻只开一个回放窗口：`_open_playback` 发现已有一个就只把它提到前面；
+  回放窗口开着时详情页点播放会被挡下（否则 `open()` 会把回放流切回直播）。
+- **取消掉的取流结果不留地址**（2026-12-03 真机：详情页播出了回放画面）：
+  `_collect_camera` 以前不管 `play` 是不是已经关掉都会 `self._cam_url = url`。
+  用户去开回放时 `_cam_wants_play` 已清空，但那个慢线程随后回来把旧地址又写了
+  回去；关回放后用户点播放，`_start_camera` 看到地址就直接连，跳过了 `open()`
+  的换源检查，连上的是还没被切走的回放流——画面里放的是录像。现在 `play` 为假
+  时结果直接丢弃，`_open_playback` / `_stop_camera` 也主动清 `_cam_url`。
+
+**换票缓存把直播和回放混在一起（2026-12-03，真机"详情页放几天前录像"）**。
+go2rtc 补丁里的 `vendor-cache.json` 键是 `did|host:port`，而 `host` 是我们自己的
+relay 端口。relay 每次都从 32108 起找空位，关掉后几乎必然复用同一个端口，于是
+**直播和回放共享同一条缓存**。回放换来的票形如
+`xiaomipvr://...?start=1795777630&duration=60`（实测是 5 天前的起点）；之后直播
+命中它，`xiaomi` 处理器会把这个 pvr 地址原样拨出去，详情页就直接播录像。
+
+应用侧的兜底（不依赖重新编译 go2rtc）：
+
+- `_purge_playback_tickets()`：go2rtc 启动前把 `vendor-cache.json` 里所有
+  `xiaomipvr://` 的票删掉，避免跨进程残留。
+- `_pvr_ports`：每次回放开流记下所用 relay 端口；之后直播开流避开这些端口
+  （`_ensure_relay(bind_port=...)`），命中不到回放票。端口范围只有 20 个，集合
+  天然有界。
+- 正在运行的 go2rtc 内存缓存不受文件删除影响，所以端口避让是进程内必需的一步。
+
+根治要改补丁：`vendorKey` 把 scheme 也放进去，并且回放那条路径**不写缓存**
+（回放每次现换票，多 0.7 秒；热跳不重拨，不影响换段速度）。改完需
+`scripts/build_go2rtc.py` 重新构建。
 
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
 

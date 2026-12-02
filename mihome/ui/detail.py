@@ -499,12 +499,11 @@ class DetailDialog(QDialog):
         #: None = 还没问过 go2rtc 这个构建支不支持云台
         self._cam_ptz_ok: bool | None = None
         self._cam_popout: CameraPopoutWindow | None = None
+        #: 当前打开的录像回放窗口（同一台设备同时只允许一个）
+        self._playback_win: PlaybackWindow | None = None
         self._cam_live = False
         #: 卡片墙已经把一条正在播的会话交给了本页：不再重新 open
         self._cam_adopted = False
-        #: 打开回放前正在看实时画面：关回放窗口时把画面接回来（2026-12-02 起
-        #: 详情页不再自动播，所以"没在播"时关窗口什么都不做，不替用户占观看位）
-        self._cam_resume_after_playback = False
         # 取流要起 go2rtc 子进程（实测 0.85s），放后台线程做，结果用队列回主线程。
         # 不用跨线程信号：窗口关掉之后线程还在跑，回调到已销毁的控件会出事。
         self._cam_url = ""
@@ -627,6 +626,12 @@ class DetailDialog(QDialog):
         )
 
     def _open_playback(self) -> None:
+        # 同一台设备只能有一处画面：回放窗口已经开着就把它提到前面，别再开第二个
+        # （两个窗口读索引 / 起流会互相把对方的流删掉）。
+        if self._playback_win is not None:
+            self._playback_win.raise_()
+            self._playback_win.activateWindow()
+            return
         """打开存储卡回放窗口。
 
         回放和实时画面**共用一个观看位**：窗口一开就把这一路换成回放源，正在看
@@ -663,15 +668,26 @@ class DetailDialog(QDialog):
         # 主动让出观看位：回放和直播共用同一个位，与其等 go2rtc 把流掐了、画面
         # 变成一格错误提示，不如在这里就把自己的画面停到"点击播放"的空态。
         # 这也是读索引的前提——设备同一时刻只认一条 MISS 会话，直播正推着的时候
-        # 索引请求会石沉大海（2026-12-02 实测 20 秒零响应）。必须在建窗口**之前**
-        # 做完：窗口一构造就开始读索引了。
+        # 索引请求会石沉大海（实测 20–45 秒零响应）。
         #
-        # **只停画面、不 release**（2026-12-02 晚改）：`release()` 会连 relay 一起
-        # 关（`CameraService.release`），而窗口一开就要用 relay 读索引——于是变成
-        # "刚拆掉马上重建"，白付 2–4 秒握手，还经常撞上设备还没断干净的那个空隙。
-        # 停掉播放器之后 go2rtc 的消费者就没了，设备那条 MISS 会话自己会散；
-        # relay 留着，读索引与起第一段都能直接用。
-        self._cam_resume_after_playback = bool(self._cam_live)
+        # **只在这里停播放器，不动取流服务**：`stop()` 只是不再消费；go2rtc 的
+        # producer 和设备侧会话还在，交给窗口的 `yield_device()` 在后台收掉
+        # （它会删流 + 关 relay，设备才会立刻放掉 MISS 会话）。这里先同步收，
+        # 会让用户点"录像回放"时干等一次 2–4 秒握手。
+        was_live = bool(self._cam_live or self._cam_job is not None)
+        # 取消详情页这边所有"还在路上"的播放意图：取流线程、轮询、看门狗。
+        # 不取消的话，旧线程可能在回放窗口读索引期间又去 open/release 一下，
+        # 把刚建好的流删掉（2026-12-03 真机：日志里一片 ``unknown stream``）。
+        self._cam_wants_play = False
+        self._cam_job_token = 0
+        # 旧地址指向的流马上会被切走/停掉，留下来只会让下次播放直接用旧流
+        # （2026-12-03 真机：详情页播放出了回放画面）。
+        self._cam_url = ""
+        self._cam_poll.stop()
+        self._cam_watchdog.stop()
+        if self._cam_play_token:
+            timing.end_on(self._cam_play_token, "打开回放窗口")
+            self._cam_play_token = 0
         if self._camera is not None:
             try:
                 self._camera.stop()
@@ -683,6 +699,7 @@ class DetailDialog(QDialog):
             self.state.node,
             self._p,
             accent=self._accent,
+            takeover=was_live,
             parent=self,
         )
         win.closed.connect(self._on_playback_closed)
@@ -692,19 +709,25 @@ class DetailDialog(QDialog):
         win.activateWindow()
 
     def _on_playback_closed(self) -> None:
-        """回放窗口关了：源已经在窗口里换回直播，这里把实时画面接回来。
+        """回放窗口关了：只把画面收回空态，**不自动播直播**。
 
-        只有**打开回放前正在看实时画面**的才自动接回来。2026-12-02 用户要求取消
-        自动播放之后，单纯点开详情页不会起流，回放关掉也不该替他占一个观看位。
+        2026-12-03 用户要求：不论打开回放前是否在播，关掉回放后都回到"点击播放"。
+        回放流和隧道由窗口自己的后台收尾线程拆掉（``leave_playback``）；这里清掉
+        旧地址，用户想继续看直播时再点播放，由 ``open()`` 在新隧道上重建。
         """
         self._playback_win = None
-        resume = self._cam_resume_after_playback
-        self._cam_resume_after_playback = False
-        if not resume:
+        if self._camera is None:
             return
-        if not self.isVisible():
-            return  # 详情页已经关了（退出时统一收窗口会走到这里）
-        QTimer.singleShot(0, self._start_camera)
+        # 打开回放时详情页被 stop() 了，状态停在 STOPPED：那个状态既没有
+        # 播放键也没有重试键，留在画面上就是一块点不动的黑屏。先无条件收回
+        # 空态，用户至少能重新点播放（2026-12-02 用户报）。
+        try:
+            self._camera.show_idle()
+        except RuntimeError:
+            return  # 详情页/控件已经被销毁（退出时收窗口会走到这里）
+        # 旧地址不要再复用：这一路刚被换回过回放源，换回直播是后台动作，可能
+        # 还没轮到。清掉地址，下次播放一定重新 open()，由它确保源是直播。
+        self._cam_url = ""
 
     def _lane_text(self) -> str:
         """【取流计时】日志里的通道名。2026-12-02 起只有远程中继一条路。"""
@@ -713,6 +736,11 @@ class DetailDialog(QDialog):
     def _start_camera(self) -> None:
         """用户点了播放：地址已就绪就直接连，否则后台取完再连。"""
         if self._camera is None:
+            return
+        if self._playback_win is not None:
+            # 回放窗口开着时点详情页的播放：同一台设备只能一处看。真去 open()
+            # 会把回放流切回直播，回放窗口那边直接黑屏。
+            self._camera.show_error("录像回放窗口还开着，先关掉它再播放")
             return
         # 单路仲裁要在这里就抢：等后台取完址再抢，可能已经把别人的 relay 改道了
         if not playbacks().claim(
@@ -774,10 +802,20 @@ class DetailDialog(QDialog):
         timing.bind(token)
         timing.mark("后台取流线程开始", "远程中继")
         try:
-            url = camera_service().open(client, node)
+            url = camera_service().open(
+                client,
+                node,
+                # 用户打开回放窗口 / 页面关掉时，`_cam_wants_play` / token 会被清掉。
+                # guard 在取流锁内执行，能拦住"已经排队、马上就要动手"的旧任务，
+                # 不让它在回放窗口读索引期间又把源改一次。
+                guard=lambda: self._cam_wants_play and token == self._cam_job_token,
+            )
         except CameraError as exc:
             timing.mark("后台取流失败", str(exc))
-            camera_service().release(did)  # 取流失败别把远程会话留在后台占位
+            # 取消不是失败：guard 在真正动 relay 之前就抛了，什么都没建，
+            # 这时去 release 会把别的承载面正在用的流删掉。
+            if exc.kind != "cancelled":
+                camera_service().release(did)  # 取流失败别把远程会话留在后台占位
             self._cam_results.put((did, "", str(exc)))
         except Exception as exc:  # noqa: BLE001 - 外部进程 + 网络，兜底别让详情页崩掉
             timing.mark("后台取流异常", str(exc))
@@ -809,21 +847,26 @@ class DetailDialog(QDialog):
             self._cam_wants_play = False
             if self._camera is None or did != self.state.did:
                 continue
+            if not play:
+                # 这次取流结果已经没人要了（用户去开回放 / 关页面 / 切了设备）。
+                # 地址可能指向马上就被切走或已经关掉的流，**绝不能存下来**给下次
+                # 播放直接用——2026-12-03 真机就是这样：详情页点播放，直接用了
+                # 回放还在跑的旧地址，画面里放出来的是录像。
+                self._cam_url = ""
+                continue
             self._cam_url = url
             self._cam_remote = True
             if job_token and url:
                 timing.mark_on(job_token, "实际通道", self._lane_text())
             if not url:
-                if play:
-                    self._cam_live = False
-                    self._camera.show_error(error)
-                    if self._cam_job is None and self._cam_play_token:
-                        timing.end_on(self._cam_play_token, "失败", error)
-                        self._cam_play_token = 0
+                self._cam_live = False
+                if self._cam_job is None and self._cam_play_token:
+                    timing.end_on(self._cam_play_token, "失败", error)
+                    self._cam_play_token = 0
+                self._camera.show_error(error)
                 continue
-            if play:
-                timing.mark("开始播放 RTSP")
-                self._start_playback()
+            timing.mark("开始播放 RTSP")
+            self._start_playback()
 
     def _on_camera_state(self, state: str) -> None:
         self._sync_ptz(state)
@@ -1013,6 +1056,9 @@ class DetailDialog(QDialog):
         self._cam_live = False
         self._cam_wants_play = False
         self._cam_job_token = 0
+        # 旧地址指向的流马上会被切走/停掉，留下来只会让下次播放直接用旧流
+        # （2026-12-03 真机：详情页播放出了回放画面）。
+        self._cam_url = ""
         self._cam_poll.stop()
         self._cam_watchdog.stop()
         self._timer.stop()

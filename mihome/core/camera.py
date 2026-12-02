@@ -38,7 +38,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import paths, relay, timing
+from . import applog, paths, relay, timing
 
 API_PORT = 1984
 RTSP_PORT = 8554
@@ -89,6 +89,38 @@ _TIMEOUT_WORDS = ("i/o timeout", "records timeout", "records read failed", "time
 def _is_timeout_text(text: str) -> bool:
     low = (text or "").lower()
     return any(word in low for word in _TIMEOUT_WORDS)
+
+
+_vendor_purged = False
+
+
+def _purge_playback_tickets() -> None:
+    """删掉 ``vendor-cache.json`` 里回放换来的票（旧 go2rtc 构建的兼容处理）。
+
+    旧构建的换票缓存键是 ``did|host``，直播和回放共用；回放票里带着
+    ``start/duration``，直播命中它就会直接放出几天前的录像（2026-12-03 真机）。
+    新构建会按 scheme 分开且不再缓存回放票；这里在 go2rtc 启动前把旧的回放票
+    清掉，避免跨进程残留。进程内只做一次。
+    """
+    global _vendor_purged
+    if _vendor_purged:
+        return
+    _vendor_purged = True
+    path = paths.data_dir() / "go2rtc" / "vendor-cache.json"
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        if not isinstance(data, dict):
+            return
+        kept = {
+            key: val
+            for key, val in data.items()
+            if not str((val or {}).get("url", "")).startswith("xiaomipvr://")
+        }
+        if len(kept) != len(data):
+            path.write_text(json.dumps(kept), "utf-8")
+            applog.log("camera", f"清掉 {len(data) - len(kept)} 张回放换票缓存")
+    except (OSError, ValueError):
+        pass
 
 
 #: 这些 kind 重试没有意义：设备离线、缺组件、凭据不全，重试多少次都是同一句话，
@@ -438,6 +470,9 @@ class Go2rtcRuntime:
         #: ``xiaomi://``（见补丁里的 ``apiRecords``），所以要区分一下：不然回放中
         #: 想重读列表会得到一句 "stream has no xiaomi source"。
         self._pvr: set[str] = set()
+        #: 当前 go2rtc 构建支不支持回放段内 offset（能力探测一次，见
+        #: ``seek_supported``）。旧构建没有 ``offset``，拖进度条只会回到段头。
+        self._seek_cap: bool | None = None
         #: ``/api/streams`` 的增删串行化：``release`` 的删除和别处的取址可能来自
         #: 不同线程，同一条流两次并发 PUT 会留下半条配置。
         self._api_lock = threading.Lock()
@@ -614,8 +649,13 @@ class Go2rtcRuntime:
                 continue
         return out
 
-    def jump_playback(self, did: str, start: int, duration: int) -> bool:
+    def jump_playback(
+        self, did: str, start: int, duration: int, offset: int = 0
+    ) -> bool:
         """在当前回放 producer 上直接换段（热跳），不重连。
+
+        ``offset`` 是段内偏移（秒）。非 0 时需要带 ``go2rtc-playback-seek.patch``
+        的构建；调用方应先用 ``seek_supported`` 判断。
 
         返回 False 表示没有在跑的回放 producer（或接口不可用），调用方应改走
         ``set_source(..., playback=...)`` 重新起流。实测换段 0.46–0.53 秒。
@@ -627,10 +667,39 @@ class Go2rtcRuntime:
                 name=self.stream_name(did),
                 start=str(int(start)),
                 duration=str(int(duration)),
+                offset=str(int(offset)),
             )
         except (urllib.error.URLError, OSError, TimeoutError, ValueError):
             return False
         return bool(body.get("ok"))
+
+    def seek_supported(self, name: str) -> bool:
+        """问一次当前构建支不支持段内 offset（只探测一次，结果缓存在实例上）。
+
+        ``apiPlayback`` 收到 ``probe=1`` 时新构建回 ``{"ok":true,"seek":true}``；
+        旧构建会因为没有 ``start`` 回 ``{"ok":false,"error":"start is required"}``。
+        用 1.2 秒短超时直接打，别走 ``_call`` 的 45 秒——这段代码在 UI 线程上。
+        """
+        if self._seek_cap is not None:
+            return self._seek_cap
+        if not self.running or not self.api_port:
+            return False
+        url = (
+            f"http://127.0.0.1:{self.api_port}/api/xiaomi/playback"
+            f"?name={urllib.parse.quote(name)}&probe=1"
+        )
+        try:
+            with urllib.request.urlopen(url, timeout=1.2) as resp:
+                body = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                self._seek_cap = False
+            return False
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            # 忙/没起来：不缓存，下次点段再问
+            return False
+        self._seek_cap = bool(body.get("ok") and body.get("seek"))
+        return self._seek_cap
 
     def _playback_url(self, src: CameraSource, start: int, duration: int) -> str:
         """同一路流的回放源：scheme 换成 ``xiaomipvr`` 并带上段起点。
@@ -772,6 +841,7 @@ class Go2rtcRuntime:
         if self.running:
             return
         self.epoch += 1
+        self._seek_cap = None
         self._sources = {s.did: s for s in sources}
         self.api_port = _pick_port(API_PORT)
         self.rtsp_port = _pick_port(RTSP_PORT, span=40)
@@ -991,6 +1061,18 @@ class CameraService:
         # ``open`` 可能阻塞数秒，串行是预期——宁可让墙面多等一会儿，也不能让
         # 两条会话同时改 go2rtc 的源、互相把 relay 抢掉。
         self._lock = threading.RLock()
+        #: 每个 did 的一次"打开意图"编号。``release`` 在锁忙时会转后台延迟释放，
+        #: 释放前比对编号：期间用户又重开了这一路，这次迟到的释放就作废，免得把
+        #: 刚建好的流删掉（UI 线程绝不能等锁，详见 ``release``）。
+        self._relay_gen: dict[str, int] = {}
+        #: 每个 did 一条读索引串行锁。读索引不再持全局锁跨 MISS 读取，但同一台
+        #: 设备仍然只能同时读一条（设备只认一条会话），用它保证串行。
+        self._index_locks: dict[str, threading.Lock] = {}
+        #: 这一路用过的**回放** relay 端口。go2rtc 旧构建的换票缓存键是
+        #: ``did|host``，直播和回放共用；回放票里带 start/duration，直播拿到它会
+        #: 直接放出几天前的录像（2026-12-03 真机）。直播开流时避开这些端口，
+        #: 让它命中不到回放票；端口范围只有 20 个，集合天然有界。
+        self._pvr_ports: dict[str, set[int]] = {}
         #: 这个 go2rtc 构建带不带云台接口；None = 还没问过
         self._ptz_ok: bool | None = None
         #: 带不带存储卡回放接口（四补丁构建才有）；None = 还没问过
@@ -1038,6 +1120,11 @@ class CameraService:
         with self._lock:
             if guard is not None and not guard():
                 raise CameraError("取流已取消", "cancelled")
+            did = str(getattr(node, "did", "") or "")
+            if did:
+                # 每次打开都算一次新的意图：迟到的 release 靠这个编号判断自己
+                # 是不是已经过时了。
+                self._relay_gen[did] = self._relay_gen.get(did, 0) + 1
             return self._open(client, node, playback=playback)
 
     def _open(
@@ -1052,6 +1139,8 @@ class CameraService:
         先建立（或复用）relay 会话，把 go2rtc 的源指到本机代理；地址不走局域网。
         """
         timing.mark("取流 open 开始", "远程中继")
+        # 必须在 go2rtc 启动前做：旧构建会把文件里的票读进内存，启动后再删就没用了。
+        _purge_playback_tickets()
         model = str(getattr(node, "model", "") or "")
         if not is_camera(model):
             raise CameraError("这不是摄像头", "not_camera")
@@ -1076,7 +1165,39 @@ class CameraService:
             cleanup_stale()
 
         did = str(getattr(node, "did", ""))
-        session = self._ensure_relay(client, did)
+        rt = self._runtime
+        if playback is None and rt is not None and rt.running and rt.is_playback(did):
+            # 从回放切回直播：设备侧的回放 MISS 会话不会因为 go2rtc 删流就立刻
+            # 释放，复用同一条中继隧道去拨直播会被当成"还有一条在推"，一直拨不上
+            # （2026-12-03 真机：Qt 只报 ``Invalid data found``）。这里先删回放流、
+            # 关隧道（relay 关闭会发 MSG_CLOSE），下面重新建一条新隧道。
+            #
+            # 放在 ``_open`` 里而不是只放在关窗路径上：详情页的 ``open()`` 和窗口
+            # 的收尾线程是并发的，谁先拿到锁都可能，必须让"切回直播"这条路径自己
+            # 保证换隧道，才能做到与顺序无关。
+            old = self._relays.get(did)
+            if old is not None:
+                # 记住回放用过的端口：旧 go2rtc 的换票缓存按 did|host 共享，
+                # 直播若命中回放票就会放出几天前的录像。
+                self._pvr_ports.setdefault(did, set()).add(old.port)
+            rt.drop_source(did)
+            self._close_relay(did)
+            timing.mark("切回直播：换新隧道", did)
+        avoid = self._pvr_ports.get(did, set()) if playback is None else set()
+        if avoid:
+            existing = self._relays.get(did)
+            if existing is not None and existing.port in avoid:
+                self._close_relay(did)
+        bind_port = relay.DEFAULT_BIND_PORT
+        if playback is None:
+            for offset in range(relay.BIND_SPAN):
+                if bind_port + offset not in avoid:
+                    bind_port += offset
+                    break
+        session = self._ensure_relay(client, did, bind_port=bind_port)
+        if playback is not None:
+            # 回放换来的票带 start/duration，记下这条隧道端口，直播绕开它。
+            self._pvr_ports.setdefault(did, set()).add(session.port)
         timing.mark("relay 通道就绪", f"proxy=127.0.0.1:{session.port}")
         src = CameraSource(
             did=did,
@@ -1107,7 +1228,14 @@ class CameraService:
             # 配置里那条源不一定还在这个进程里：``release`` 关中继时会把它 DELETE
             # 掉（生产者要跟着停，否则会留着连已关掉的端口）。所以两个条件都要满足
             # 才算"能直接复用"。
-            if _same_source(current, src) and self._runtime.has_stream(did) and playback is None:
+            if (
+                _same_source(current, src)
+                and self._runtime.has_stream(did)
+                and playback is None
+                # 这一路还停在回放源（xiaomipvr://）时不能复用：回放窗口关掉后
+                # 换回直播是后台线程，可能还没轮到；直接复用会拿回放流当直播播。
+                and not self._runtime.is_playback(did)
+            ):
                 timing.mark("go2rtc 复用现有流")
                 return self._runtime.url(did)
             # 单流级增删，不重启进程：监控页多路同屏时，开一路不能把别的路踢黑。
@@ -1140,6 +1268,8 @@ class CameraService:
             binary = find_binary()
             if binary is None:
                 return False
+            # go2rtc 一起来就会把换票缓存读进内存：必须先清旧回放票，再启动。
+            _purge_playback_tickets()
             if not self._cleaned_stale:
                 self._cleaned_stale = True
                 cleanup_stale()
@@ -1165,7 +1295,9 @@ class CameraService:
             return True
 
     # -- relay 会话 ------------------------------------------------------
-    def _ensure_relay(self, client: Any, did: str) -> relay.RelaySession:
+    def _ensure_relay(
+        self, client: Any, did: str, *, bind_port: int = relay.DEFAULT_BIND_PORT
+    ) -> relay.RelaySession:
         """这台设备复用自己那条会话；没有 / 不能用时才新建。
 
         **不能跨设备复用**：会话里带着 vendor 授权和 P2P id，是绑死一台摄像头的。
@@ -1185,7 +1317,7 @@ class CameraService:
                 lambda: relay.request_vendor(client.raw(), did)
             )
             timing.mark("创建 relay 会话")
-            session = relay.RelaySession(vendor)
+            session = relay.RelaySession(vendor, bind_port=bind_port)
             session.start()
         except relay.RelayError as exc:
             timing.mark("relay 启动失败", str(exc))
@@ -1229,17 +1361,46 @@ class CameraService:
 
         删除放在服务锁里**同步**做：后台删会和"用户马上又点开"撞车——PUT 刚把
         新流建好，迟到的 DELETE 又把它删了。
+
+        **调用方可能就在 UI 线程**（关回放窗口、详情页切换都会走到这里），所以
+        锁忙时绝不阻塞：只做一次非阻塞 ``acquire``，拿不到就丢给后台线程等锁，
+        并用 ``_relay_gen`` 保证迟到的那次释放不会删掉期间重开的新流。
         """
-        with self._lock:
-            if not did:
+        if not did:
+            with self._lock:
                 self._close_relay()
+            return
+        gen = self._relay_gen.get(did, 0)
+        if not self._lock.acquire(blocking=False):
+            threading.Thread(
+                target=self._release_when_idle, args=(did, gen), daemon=True
+            ).start()
+            return
+        try:
+            self._release_locked(did)
+        finally:
+            self._lock.release()
+
+    def _release_when_idle(self, did: str, gen: int) -> None:
+        """后台补一次释放（调用方持锁时用）。期间重开过就作废。"""
+        if not self._lock.acquire(timeout=60.0):
+            return
+        try:
+            if self._relay_gen.get(did, 0) != gen:
+                timing.mark("延迟释放作废", f"{did} 期间已重新打开")
                 return
-            if did not in self._relays:
-                return
-            runtime = self._runtime
-            if runtime is not None and runtime.running:
-                runtime.drop_source(did)
-            self._idle_relay(did)
+            self._release_locked(did)
+        finally:
+            self._lock.release()
+
+    def _release_locked(self, did: str) -> None:
+        """释放一台设备（调用方持锁）。"""
+        if did not in self._relays:
+            return
+        runtime = self._runtime
+        if runtime is not None and runtime.running:
+            runtime.drop_source(did)
+        self._idle_relay(did)
 
     def reset_relay(self, did: str) -> None:
         """立刻关掉这一路的 relay（不等闲置 TTL），并把流一起删掉。
@@ -1430,7 +1591,10 @@ class CameraService:
         with self._lock:
             if rt is not None and rt.running and rt.has_stream(did) and not rt.is_playback(did):
                 return  # 已经在，而且是直播源：读索引直接可用
-            self.open(client, node)
+        # 不在锁里做握手：``open()`` 内部自己会拿锁串行化，而这里再持一层锁
+        # 会把 2–20 秒的 relay 握手暴露给所有调用方（UI 线程的 release 就在
+        # 其中）。锁只用来做上面那个快速判断。
+        self.open(client, node)
 
     def records(self, did: str) -> list[RecordSegment]:
         """读这台设备的存储卡录像索引（一次读全，实测 0.75 秒 / 覆盖 5.9 天）。
@@ -1452,8 +1616,12 @@ class CameraService:
             # 就是 20 秒零响应。所以不看"有没有消费者"，直接把流 DELETE + PUT
             # 一遍（实测 27 ms，没有消费者的流不会拨号）——只看消费者会漏掉
             # "刚停了画面、producer 还挂着"的那几秒（2026-12-02 真机就卡在这）。
+            index_lock = self._index_locks.setdefault(did, threading.Lock())
             if rt.has_stream(did):
                 rt.detach(did)
+        # 真正的读（最长 20 秒）**不持全局锁**：UI 线程的 release 不能在这里排队
+        # 干等。同一台设备用一条专用锁串行，避免两次读取各开一条 MISS 会话。
+        with index_lock:
             return rt.records(did)
 
     def is_playback(self, did: str) -> bool:
@@ -1494,27 +1662,93 @@ class CameraService:
             return ""
         return rt.tail_log(lines)
 
-    def jump_playback(self, did: str, start: int, duration: int) -> bool:
+    def jump_playback(
+        self, did: str, start: int, duration: int, offset: int = 0
+    ) -> bool:
         """在当前回放流上直接换段（热跳，实测 0.46–0.53 秒）。
 
-        返回 False 表示现在没有在跑的回放 producer（还没起流 / 刚换回直播），
-        调用方改走 ``open(..., playback=...)`` 重新起一段。
+        ``offset`` 是段内偏移（秒）；非 0 需要新版取流组件，先用
+        ``seek_supported`` 判断。返回 False 表示现在没有在跑的回放 producer
+        （还没起流 / 刚换回直播），调用方改走 ``open(..., playback=...)``。
         """
         rt = self._runtime
         if rt is None or not rt.running or not did:
             return False
-        return rt.jump_playback(did, start, duration)
+        return rt.jump_playback(did, start, duration, offset)
+
+    def seek_supported(self, did: str) -> bool:
+        """当前取流组件支不支持回放段内 offset 跳转。"""
+        rt = self._runtime
+        if rt is None or not rt.running or not did:
+            return False
+        return rt.seek_supported(rt.stream_name(did))
 
     def set_live(self, did: str) -> None:
-        """把这一路从回放换回直播（还是同一个观看位、同一个流名）。"""
+        """把这一路从回放换回直播（还是同一个观看位、同一个流名）。
+
+        **只在确实是回放源时才换**：关回放窗口时这一步是甩到后台线程的，可能
+        在新一轮回放已经起播之后才轮到。无条件 DELETE+PUT 会把正在播的 RTSP
+        连接直接掐断（Qt 那边只报 ``Demuxing failed``，go2rtc 侧看不到错误）。
+        """
         with self._lock:
             rt = self._runtime
             if rt is None or not rt.running:
+                return
+            if not rt.is_playback(did):
                 return
             try:
                 rt.set_live(did)
             except CameraError as exc:
                 timing.mark("切回直播失败", str(exc))
+
+    def leave_playback(self, did: str) -> bool:
+        """回放窗口关闭：若这一路还是回放源，删流并**关掉这条 relay**。
+
+        为什么不能只 ``set_live``（2026-12-03 真机日志定位）：回放 producer 结束
+        时只关 socket、不发 MSG_CLOSE，设备要靠自己超时才放掉 MISS 会话；而换回
+        直播如果复用同一条中继隧道，设备仍把新连接当成"另一条在推"，直播一直拨
+        不上（Qt 只报 ``Invalid data found``，go2rtc 侧没有错误行）。关隧道会由
+        relay 发 MSG_CLOSE，设备立刻释放会话；下一次 ``open()`` 用新隧道重建直播源。
+
+        只在这个窗口确实留下回放源时才动手：只是读了列表、或用户已经又开了回放
+        窗口，都不该拆别人的隧道。
+        """
+        if not did:
+            return False
+        with self._lock:
+            rt = self._runtime
+            if rt is None or not rt.running or not rt.is_playback(did):
+                return False
+            session = self._relays.get(did)
+            if session is not None:
+                # 记下回放端口：下次直播开流要绕开它，别命中回放的换票缓存。
+                self._pvr_ports.setdefault(did, set()).add(session.port)
+            rt.drop_source(did)
+            self._close_relay(did)
+            timing.mark("退出回放：关掉旧隧道", did)
+            return True
+
+    def yield_device(self, did: str) -> bool:
+        """把设备让给另一处播放器：删掉这一路的流，并关掉 relay（发 MSG_CLOSE）。
+
+        打开回放窗口时用：详情页的播放器虽然 ``stop()`` 了，go2rtc 里那条直播
+        producer 不一定已经退干净，设备侧仍占着那条 MISS 会话。直接去读索引会
+        石沉大海（2026-12-03 真机：详情页播着时开回放，列表 45 秒超时）。这里先
+        把流和隧道一起收掉，读索引再用新隧道重新建。
+
+        只在**真有流**时动手：没有流说明没人在推，保留 relay 让读索引直接复用
+        （用户没看画面时开回放仍然是 1–2 秒）。
+        """
+        if not did:
+            return False
+        with self._lock:
+            rt = self._runtime
+            if rt is None or not rt.running or not rt.has_stream(did):
+                return False
+            rt.drop_source(did)
+            self._close_relay(did)
+            timing.mark("让出设备：关掉旧隧道", did)
+            return True
 
 
 _SERVICE: CameraService | None = None

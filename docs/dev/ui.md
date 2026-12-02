@@ -2306,10 +2306,12 @@ head。容器高度取自身 `sizeHint`（26），贴住 8px 顶边，三页标�
 6–10 秒（云端授权 + relay 握手 + MISS 拨号 + 等 GOP），而且白占一个观看位。所以
 `DetailDialog._auto_start_camera()` / `_cam_auto_started` 整段删掉，构造里不再挂
 `QTimer.singleShot(0, ...)`，画面停在播放键上等用户点。两处例外都保留：
-`adopt_playing_camera`（从卡片墙接手正在播的会话，那是用户点过播放的）和
-"关回放窗口时接回实时画面"——后者只在**打开回放前正在看**时才做
-（`_cam_resume_after_playback`），没在看就什么都不做，不替用户占位。
-验证：`scripts/verify_camera_autoplay.py`（18 项，改成钉"没有这条路"）。
+`adopt_playing_camera`（从卡片墙接手正在播的会话，那是用户点过播放的）。
+**2026-12-03 起"关回放窗口接回实时画面"也取消了**：不论打开回放前是否在播，关掉
+回放窗口后详情页都只回到"点击播放"的空态，不再自动起流。
+验证：`scripts/verify_camera_autoplay.py`（22 项，钉住"没有自动播这条路"）。
+另：`_collect_camera` 对已经取消的取流结果不再缓存地址（2026-12-03 真机：详情页
+播放出了回放画面，就是因为取消后旧地址又被写回 `_cam_url`，下次播放跳过了换源）。
 
 ## 排序与隐藏设备
 
