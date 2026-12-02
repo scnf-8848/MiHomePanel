@@ -63,6 +63,8 @@ class FakeService:
         self._records_failed = 0
         #: 这一路当前是不是回放源（`is_playback` 的假实现）
         self.playback_source = False
+        #: `last_stream_error` 要回的话（空串 = 没读到原因）
+        self.stream_error = ""
         base = 1796212649
         self._records = [
             RecordSegment(base, 60, True),
@@ -99,6 +101,14 @@ class FakeService:
 
     def reset_relay(self, did=""):
         self.calls.append(("reset_relay", did))
+
+    def last_stream_error(self, did):
+        #: go2rtc 侧最近一次失败原因（空串 = 没读到）
+        self.calls.append(("last_stream_error", did))
+        return self.stream_error
+
+    def tail_go2rtc(self, lines=8):
+        return ""
 
     def open(self, client, node, *, playback=None, guard=None):
         self.calls.append(("open", playback))
@@ -216,6 +226,22 @@ def main() -> int:
                   str(service.calls))
             service.playback_source = False
 
+            # 刚读完索引就点段：设备侧的会话还没释放（补丁里的 Records 只关
+            # socket、不发 MSG_CLOSE），先等 _SESSION_SETTLE 再拨，别去撞。
+            win._loaded_at = time.monotonic()
+            opens = len([c for c in service.calls if c[0] == "open"])
+            win._view._state = pw.CameraView.IDLE
+            win._play(service._records[2])
+            pump(app, 0.4)
+            check("刚读完索引先等一下",
+                  len([c for c in service.calls if c[0] == "open"]) == opens,
+                  str(service.calls))
+            pump(app, 1.4)
+            check("等够了才拨号",
+                  len([c for c in service.calls if c[0] == "open"]) == opens + 1,
+                  str(service.calls))
+            win._loaded_at = 0.0
+
             # 看门狗：到点还没画面就明说 + 露出重试（否则加载圈转一辈子）
             win._current = RecordSegment(1796212649, 60)
             win._view._state = pw.CameraView.LOADING
@@ -297,6 +323,38 @@ def main() -> int:
               str(win2._tree.topLevelItemCount()))
         check("重试成功后不显示失败", win2._retry.isHidden())
         win2.close()
+        pump(app, 0.2)
+
+        # 起播就失败（go2rtc 在 DESCRIBE 里同步拨号，拨不通直接回 404）：要自动
+        # 换隧道重铺源，而不是把 404 翻译成"Invalid data found"甩给用户。
+        # 重试用完时状态行必须带上 go2rtc 侧的真原因。
+        broken = FakeService()
+        broken.stream_error = "设备没应答（多半是刚断开上一路画面），点重试"
+        pw.camera_service = lambda: broken  # type: ignore[assignment]
+        win4 = pw.PlaybackWindow(FakeClient(), FakeNode(),
+                                 theme.palette_for("light", "light"), accent="#3D7EFF")
+        win4._view.play = lambda url: None  # type: ignore[method-assign]
+        pump(app, 0.5)
+        seg = broken._records[0]
+        win4._play(seg)
+        pump(app, 0.3)
+        opens_before = len([c for c in broken.calls if c[0] == "open"])
+        # 播放器报"打不开"：本窗口应自己重铺源（不是重连同一个死地址）
+        win4._view._state = pw.CameraView.ERROR
+        win4._on_view_state(pw.CameraView.ERROR)
+        pump(app, 1.9)  # _OPEN_DELAYS 第一档 1.5 s
+        check("起播失败自动重铺源",
+              len([c for c in broken.calls if c[0] == "open"]) > opens_before,
+              str(broken.calls))
+        check("重铺源前换新 relay", any(c[0] == "reset_relay" for c in broken.calls),
+              str(broken.calls))
+        # 再用完次数：该给结论了（说人话，不是 FFmpeg 原话）
+        win4._open_tries = win4._OPEN_ATTEMPTS
+        win4._on_view_state(pw.CameraView.ERROR)
+        pump(app, 0.2)
+        check("重试用完说真原因", "设备没应答" in win4._status.text(), win4._status.text())
+        check("重试用完露出重试", not win4._retry.isHidden())
+        win4.close()
         pump(app, 0.2)
 
         # 不可重试的失败（设备离线）不该白白多试两轮

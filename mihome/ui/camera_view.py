@@ -398,6 +398,10 @@ class CameraView(QWidget):
         self._url = ""
         #: 首帧前还允许自动重连几次（只对瞬时错误，见 ``_on_error``）
         self._retries = 1
+        #: 每次 ``play()`` 允许重连几次的上限。回放窗口会把它设成 0：那边重连
+        #: 同一个地址没有意义（go2rtc 的 producer 已经死了，重连只会再吃一个
+        #: 404），要换隧道重铺源，由回放窗口自己做（见 ``PlaybackWindow._reopen``）。
+        self._max_retries = 1
         #: 加载态进度条的相位（0..1），由 ``_clock`` 推进
         self._progress = 0.0
         self._hover = False
@@ -988,6 +992,12 @@ class CameraView(QWidget):
         self._refresh_buttons()
 
     # -- 播放控制 --------------------------------------------------------
+    def set_auto_reconnect(self, count: int) -> None:
+        """首帧前允许自动重连几次（默认 1）。回放窗口传 0，见 ``_max_retries``。"""
+        self._max_retries = max(0, int(count))
+        if self._retries > self._max_retries:
+            self._retries = self._max_retries
+
     def play(self, url: str) -> None:
         """建立 RTSP 会话并连续播放。只应在用户点过播放（或重试）之后调用。"""
         # 新开一路就回到静音：上一次开过声音不继承。暂停/继续（``toggle``）和换承载面
@@ -999,7 +1009,7 @@ class CameraView(QWidget):
         self._apply_mute()
         self._refresh_buttons()
         self._url = url
-        self._retries = 1
+        self._retries = self._max_retries
         self._image = None
         self._frames = 0
         self._painted = False
@@ -1045,7 +1055,7 @@ class CameraView(QWidget):
             # 会话在别的承载面手里：这里再开就是第二路
             return
         timing.mark("点下播放（控件）")
-        self._retries = 1
+        self._retries = self._max_retries
         self._progress = 0.0
         self._hint = "加载中…"
         self._sub = ""

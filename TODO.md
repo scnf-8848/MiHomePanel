@@ -113,6 +113,19 @@
 
 ## 最近完成（2026-11-15 ~ 12-02）
 
+- **回放报 "Invalid data found"：查清 404 的真相（2026-12-02 深夜）**：用户报
+  `Failed reading RTSP data: Error number -138` +
+  `Invalid data found when processing input`。本地起 go2rtc 实例实测两件事：
+  ① 源真的拨号失败是 `0.57 s → 404`，和"流名不存在"（`0.00 s → 404`）长得一模一样——
+  `Stream.AddConsumer` 里是**同步** `prod.Dial()`，错直接变成 404，Qt 只能压成一句
+  "Invalid data found"；② 真因只在 go2rtc 日志的
+  `WRN [rtsp] error="streams: ..." stream=cam_x` 里，而那份日志每次启动 `wb` 清空。
+  于是：留一份 `go2rtc.prev.log`、加 `last_stream_error()` + `explain_stream_error()`
+  翻译、失败时把"原因 + go2rtc 尾部"写进 `camera.log`。另外发现补丁里的 `Records`
+  结束只关 socket、**不发 MSG_CLOSE**（cs2 的 `msgClose` 从没主动发过），设备靠超时
+  释放会话——所以读完索引 1.5 秒内点第一段必被拒：加 `_SESSION_SETTLE`，起播失败再
+  `reset_relay` + 重铺源重试 2 次（1.5/3.0 秒），`CameraView.set_auto_reconnect(0)`
+  让回放不要重连同一个死地址。`Unknown hw device type "none"` 进 Qt 噪声过滤。
 - **回放一直转圈 + 取消详情页自动播放 + relay 闲置复用（2026-12-02 晚）**：用户报
   "录像回放一直在加载，播放不出来"，同时问"去掉局域网后详情页变很慢，监控页却正常"，
   并要求取消详情页自动播放。三件事一起改：

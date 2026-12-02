@@ -74,6 +74,10 @@ _QT_KNOWN_NOISE = (
     # DWMWA_USE_IMMERSIVE_DARK_MODE）。Win10 的 DWM 不认这个属性，Qt 回退到浅色
     # 边框时打一句警告。我们本来就自绘无边框窗口，这句纯噪声（2026-12-02 用户问过）。
     "QWindowsWindow::setDarkBorderToWindow:",
+    # 我们自己把 ``QT_FFMPEG_DECODING_HW_DEVICE_TYPES`` 设成 "none" 来关硬解
+    # （见 ui/camera_view.py 顶部：这台机器的 D3D 纹理分配会 8007000e）。Qt 的
+    # ffmpeg 后端不认识 "none" 这个词，每次建播放器都喊一句，纯噪声。
+    'Unknown hw device type "none"',
 )
 
 

@@ -743,6 +743,36 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
    `_on_view_state`，出画面后状态行回到"18:01:44 – 18:02:44 · 60 秒"，不再永久停在
    "正在打开…"。`_on_retry` 有当前段就重播这一段（不重读整张索引）。
 
+**起播失败要自动重铺源；go2rtc 的 404 必须翻译（2026-12-02 第四次真机）**。用户报
+`[rtsp] Failed reading RTSP data: Error number -138` +
+`Could not open media ... Invalid data found when processing input`。查清楚两件事：
+
+1. **那句 "Invalid data found" 里没有任何信息**。go2rtc 在 `Stream.AddConsumer` 里
+   **同步** `prod.Dial()`，拨不通就直接让 RTSP 回 404——本地起实例实测：源真的拨号失败
+   是 `0.57 s → 404`，和"流名根本不存在"（`0.00 s → 404`）长得一模一样。真正的原因
+   只写在 go2rtc 自己的日志里：`WRN [rtsp] error="streams: ..." stream=cam_<did>`。
+   而那份日志以前每次启动都用 `wb` 清空，用户一重启证据就没了。
+   → 现在启动前把上一份改名 `go2rtc.prev.log`；新增
+   `Go2rtcRuntime.last_stream_error(did)`（读尾部 400 行，只认 90 秒内、认流名不串流）
+   + `explain_stream_error()` 把 `401` / `i/o timeout` / `no route` 这些翻成人话；
+   `_give_up()` 还会把"原因 + go2rtc 尾部 8 行"写进 `logs/camera.log`，用户只要说
+   "看不了"就能定位到哪一步断。
+2. **读完索引马上起回放，是一次结构性撞击**。补丁里的 `Client.Records()` 结束只
+   `defer client.Close()`（关 socket），**不发 `MSG_CLOSE`**——`cs2` 包里 `msgClose = 0xF0`
+   只在收包时被 skip，代码里从来没有主动发过。设备侧的会话要靠自己超时才释放。
+   所以"列表刚出来 1 秒内点第一段"几乎必被拒。
+   → `_SESSION_SETTLE = 1.5` 秒：`_on_loaded` 记 `_loaded_at`，`_play` 首次起播时若
+   距读完不足 1.5 秒就先等够再拨（期间状态行照常写"正在打开…"）。
+   → 仍然失败就自动重铺源：`_retry_open()` 先 `reset_relay(did)` 换隧道、再 `open(playback=)`
+   重新 PUT，最多 2 次、间隔 1.5 / 3.0 秒（半死 relay 上重铺一万次也是同一个 404）。
+   → `CameraView.set_auto_reconnect(0)`：回放不要"重连同一个已经死掉的地址"，那次重连
+   只会再吃一个 404；换隧道这件事归回放窗口管。只有**从没出过画面**才算"没打开"会重试，
+   播过再断是另一回事（`_played_ok`）。
+
+顺带：`[qt WARN] Unknown hw device type "none"` 是 Qt 不认识我们用来关硬解的
+`QT_FFMPEG_DECODING_HW_DEVICE_TYPES=none`（见 `ui/camera_view.py` 顶部），纯噪声，
+已进 `core/applog.py` 的 `_QT_KNOWN_NOISE`。
+
 **读索引前还要把流铺回去（2026-12-02 第二次真机，`unknown stream`）**：上面第 1 步的
 `playbacks().release()` 走远程时会连 relay 一起关，`CameraService.release()` 顺手把
 这条流从 go2rtc 删掉（那是 11-29 的 60 s 卡顿修复）；也可能这条流压根没登记过
@@ -761,9 +791,11 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
 起段那边同一条通道（只有远程中继），`open(..., playback=...)` 不再需要通道参数。
 
 **验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 超时话术 /
-读索引必让出 / 热跳降级 / 三态探测 / 铺源四种情形）、`scripts/verify_playback_window.py`
+读索引必让出 / 热跳降级 / 三态探测 / 铺源四种情形 / go2rtc 侧真因的读取与翻译，
+48 项）、`scripts/verify_playback_window.py`
 （三级懒加载 / 点行展开与箭头 / 点段走 open / 在播与"已是回放源"都走热跳 / 首帧看门狗 /
-重试重播这一段 / 失败自动重试 / 离线不重试 / 进度与拖动的基线和降级）、
+重试重播这一段 / 失败自动重试 / 离线不重试 / 读完索引先等会话释放 / 起播失败自动换隧道
+重铺源 / 重试用完说真原因，46 项）、
 `scripts/verify_camera_release.py`（流立刻删、relay 闲置到期才关、期间重开复用）、
 `scripts/verify_camera_autoplay.py`（详情页不自动起流）。
 真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。

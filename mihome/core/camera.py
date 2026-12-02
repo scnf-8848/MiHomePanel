@@ -113,6 +113,41 @@ def retryable(exc: CameraError) -> bool:
     return exc.kind not in _NO_RETRY_KINDS
 
 
+#: go2rtc 侧原因的翻译表：原文是 ``streams: 401 Unauthorized`` / ``miss: dial
+#: ... i/o timeout`` 这类，用户看不懂，也推不出下一步该做什么。
+_STREAM_ERROR_HINTS = (
+    ("401", "云端没给取流授权，重新登录再试"),
+    ("unauthorized", "云端没给取流授权，重新登录再试"),
+    ("403", "这个账号没有这台设备的权限"),
+    ("forbidden", "这个账号没有这台设备的权限"),
+    ("i/o timeout", "设备没应答（多半是刚断开上一路画面），点重试"),
+    ("deadline exceeded", "设备没应答（多半是刚断开上一路画面），点重试"),
+    ("no route", "连不上中继，检查网络"),
+    ("connection refused", "中继端口已经关了，点重试重连"),
+    ("eof", "设备把连接关了（观看位可能被别的端占了）"),
+    ("start is required", "内部参数丢了段起点，重开这段"),
+    ("no xiaomi source", "这一路当时是回放源，先停下再重读列表"),
+)
+
+
+def explain_stream_error(raw: str) -> str:
+    """把 go2rtc 的报错翻成一句能指导下一步的话。
+
+    兜底保留原文（截断）：翻不出来时宁可让用户看到技术细节，也别只给一句
+    ``Invalid data found when processing input``——那句话既没说哪一步断的，
+    也没说该怎么办。
+    """
+    low = (raw or "").lower()
+    if not low:
+        return ""
+    for mark, hint in _STREAM_ERROR_HINTS:
+        if mark in low:
+            return hint
+    text = raw.strip()
+    return text if len(text) <= 160 else text[:157] + "…"
+
+
+
 #: 2026-12-02 起**只走远程中继**：局域网直连那条路（探测 + 直连 URL + lan_first 回落）
 # 整条删掉了（用户定的）。``CameraSource.localip`` 只作为设备信息留着。
 
@@ -752,6 +787,15 @@ class Go2rtcRuntime:
         flags = 0
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # 上一次的日志先留一份：go2rtc 的 "为什么拨不通" 只在它自己的日志里写
+        # （形如 ``WRN [rtsp] error="streams: ..." stream=cam_x``），而 RTSP 客户端
+        # 那边只会收到一个 404。用 ``wb`` 直接清空的话，用户一重启程序证据就没了
+        # （2026-12-02 真机：回放一直 404，日志 0 字节，无从下手）。
+        try:
+            if self._log_path.exists() and self._log_path.stat().st_size:
+                self._log_path.replace(self._log_path.with_suffix(".prev.log"))
+        except OSError:
+            pass
         try:
             with open(self._log_path, "wb") as log:
                 self._proc = subprocess.Popen(
@@ -874,6 +918,40 @@ class Go2rtcRuntime:
             return ""
         picked = [ln.strip() for ln in text.splitlines() if ln.strip()][-lines:]
         return "｜".join(picked)
+
+    def last_stream_error(self, did: str, window: float = 90.0) -> str:
+        """这条流最近一次 producer 报错，用 go2rtc 自己的话。
+
+        为什么非要有它：go2rtc 在 RTSP 的 ``DESCRIBE`` 里**同步**拨号
+        （``Stream.AddConsumer`` → ``prod.Dial()``），拨不通就直接回 404
+        —— 2026-12-02 实测：真源拨号失败也是 0.5 秒回 404，和不存在的流长得
+        一模一样。客户端（Qt/FFmpeg）只能把它压成
+        ``Invalid data found when processing input``，真正的原因（换票 401、
+        MISS 握手超时、中继断开）只写在 go2rtc 日志里。
+
+        形如 ``23:09:17 WRN [rtsp] error="streams: 401 Unauthorized" stream=cam_1``。
+        只认 ``window`` 秒内的：日志是整个进程共用的，上一次的错不能让这次背锅。
+        """
+        name = self.stream_name(did)
+        try:
+            text = self._log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        now = datetime.now()
+        for line in reversed(text.splitlines()[-400:]):
+            if f"stream={name}" not in line or "error=" not in line:
+                continue
+            age = _log_age(line, now)
+            if age is not None and age > window:
+                return ""
+            tail = line.split("error=", 1)[1].strip()
+            if tail.startswith('"'):
+                end = tail.find('"', 1)
+                if end > 0:
+                    return tail[1:end].strip()
+            cut = tail.find(" stream=")
+            return (tail[:cut] if cut > 0 else tail).strip()
+        return ""
 
     def recent_failure(self, window: float = 20.0) -> str:
         """最近 ``window`` 秒内日志里有没有"流被对端掐断"。
@@ -1375,6 +1453,34 @@ class CameraService:
         rt = self._runtime
         return bool(rt is not None and rt.running and rt.is_playback(did))
 
+    def last_stream_error(self, did: str) -> str:
+        """这一路最近一次失败的原因（人话）；说不出来就返回空串。
+
+        go2rtc 把 producer 拨号失败一律变成 RTSP 404，客户端只能看到
+        ``Invalid data found``。真正的原因在 go2rtc 自己的日志里，这里读出来
+        翻译一次，界面就能说"设备没应答"而不是"无法打开画面"。
+        """
+        rt = self._runtime
+        if rt is None or not rt.running:
+            return ""
+        raw = rt.last_stream_error(did)
+        if not raw:
+            return ""
+        timing.mark("go2rtc 侧失败原因", raw)
+        return explain_stream_error(raw)
+
+    def tail_go2rtc(self, lines: int = 8) -> str:
+        """go2rtc 日志末尾几行。排障用：回放打不开时写进 camera.log。
+
+        用户机器上"回放一直转圈"这类问题，界面上永远只有一个
+        ``Invalid data found``；真正的原因只在 go2rtc 自己的日志里，而那份
+        日志以前每次启动都会被清空（现在留一份 ``.prev.log``）。
+        """
+        rt = self._runtime
+        if rt is None:
+            return ""
+        return rt.tail_log(lines)
+
     def jump_playback(self, did: str, start: int, duration: int) -> bool:
         """在当前回放流上直接换段（热跳，实测 0.46–0.53 秒）。
 
@@ -1425,6 +1531,7 @@ __all__ = [
     "CameraService",
     "CameraSource",
     "Go2rtcRuntime",
+    "explain_stream_error",
     "find_binary",
     "is_camera",
     "missing_binary_hint",

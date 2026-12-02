@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import applog
 from ..core.camera import CameraError, RecordSegment, retryable
 from ..core.camera import shared as camera_service
 from . import theme
@@ -104,6 +105,17 @@ class PlaybackWindow(QWidget):
     _ATTEMPTS = 3
     #: 每次重试前等多久（秒），按次序取；次数多于表长就沿用最后一个。
     _RETRY_DELAYS = (1.0, 2.0)
+    #: 起播失败后自动重铺源再试几次。和读索引同一个道理：go2rtc 在 RTSP 的
+    #: DESCRIBE 里同步拨号，拨不通就直接回 404（0.5 秒），而这条路上的两段 UDP
+    #: 握手都会偶发无应答。重试时**必须换隧道**（``reset_relay``）：半死的 relay
+    #: 上重铺一万次也是同一个 404。
+    _OPEN_ATTEMPTS = 2
+    #: 起播重试前等多久（秒）。比读索引那档长：设备刚被读索引用过一条 MISS 会话，
+    #: 侧释放要几秒，拨号太快会被当成"还有一条在推"直接拒绝。
+    _OPEN_DELAYS = (1.5, 3.0)
+    #: 读完索引到起回放之间至少隔多久（秒）。补丁里的 ``Records`` 只关 socket、
+    #: 不发 MSG_CLOSE，设备侧的会话要靠自己超时释放；这段时间内起回放会被拒。
+    _SESSION_SETTLE = 1.5
 
     def __init__(
         self,
@@ -126,6 +138,12 @@ class PlaybackWindow(QWidget):
         self._load_token = 0
         self._token = 0
         self._closing = False
+        #: 这一轮起播已经自动重铺源几次（``_play`` 里归零）
+        self._open_tries = 0
+        #: 这一轮有没有真的出过画面。区分"打不开"和"播着断了"：只有前者才自动重铺源
+        self._played_ok = False
+        #: 索引读完的时刻（``monotonic``）。见 ``_on_loaded``：设备侧会话还没释放
+        self._loaded_at = 0.0
         #: 这一段到底能不能拖动（设备现推的流不一定支持，见 `_verify_seek`）
         self._seek_ok = True
         self._seek_target: int | None = None
@@ -234,6 +252,10 @@ class PlaybackWindow(QWidget):
         self._view.set_stage_mode(True)
         self._view.set_contain_fit(True)
         self._view.setMinimumSize(540, 300)
+        # 首帧前的自动重连交给本窗口（``_reopen``）：那边要换隧道重铺源，
+        # 而 CameraView 的重连只是又 setSource 一次同一个网址——go2rtc 的
+        # producer 已经死了，重连只会再吃一个 404。
+        self._view.set_auto_reconnect(0)
         self._view.finished.connect(self._on_finished)
         self._view.progress.connect(self._on_progress)
         self._view.state_changed.connect(self._on_view_state)
@@ -426,6 +448,13 @@ class PlaybackWindow(QWidget):
         self._retry.hide()
         items = records if isinstance(records, list) else []
         self._records = items
+        # 读完索引的那一刻，设备上还留着一条刚用过的 MISS 会话：补丁里的
+        # ``Records`` 结束只 ``client.Close()``（关 socket），**不发 MSG_CLOSE**
+        # （cs2 的 ``msgClose`` 只被接收、从不主动发），设备要靠自己超时才释放。
+        # 马上拨 0x10d 起回放会被当成"还有一条在推"直接拒——真机表现就是
+        # 列表出来了、点第一段一直转圈。这里记个时间戳，``_play`` 据它补一个
+        # 最短间隔，别去撞那个窗口。
+        self._loaded_at = time.monotonic()
         if not items:
             self._status.setText("没有找到录像（确认存储卡已插好、有录像）")
             return
@@ -505,6 +534,8 @@ class PlaybackWindow(QWidget):
         if self._closing:
             return
         self._current = seg
+        self._open_tries = 0
+        self._played_ok = False
         self._reset_progress()
         self._retry.hide()
         self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒")
@@ -519,14 +550,89 @@ class PlaybackWindow(QWidget):
             base = self._view.position()
             if service.jump_playback(self._did, seg.start, seg.duration):
                 self._seg_base = base
+                self._played_ok = True
                 self._arm_watch(15000)
                 return
+        self._open_tries = 0
+        # 刚读完索引就点：设备上那条会话还没释放（见 ``_on_loaded``），等一会儿
+        # 再拨，比拨失败再重试快——重试一次要 1.5 秒起，而且中间界面写着"没连上"。
+        wait = self._SESSION_SETTLE - (time.monotonic() - self._loaded_at)
+        if wait > 0 and self._view.state not in (
+            CameraView.PLAYING,
+            CameraView.PAUSED,
+            CameraView.LOADING,
+        ):
+            self._status.setText(f"{_hhmmss(seg.start)} 正在打开…")
+            self._arm_watch(30000 + int(wait * 1000))
+            QTimer.singleShot(int(wait * 1000), lambda s=seg: self._reopen(s))
+        else:
+            self._reopen(seg)
+
+    def _reopen(self, seg: RecordSegment) -> None:
+        """铺源 + 打开这一段（``_play`` 起播和起播重试都走这里）。"""
         self._token += 1
         token = self._token
         self._status.setText(f"{_hhmmss(seg.start)} 正在打开…")
         # 取流这一段（relay 握手 + 拨号）本身就要几秒，给宽一点再看门狗
         self._arm_watch(30000)
         threading.Thread(target=self._open_worker, args=(token, seg), daemon=True).start()
+
+    def _retry_open(self) -> None:
+        """起播失败后自动重来：**换隧道 + 重铺源**，不是在同一个死地址上重连。
+
+        go2rtc 的 RTSP 在 DESCRIBE 里同步拨号，拨不通就回 404；而 relay 那条
+        UDP 隧道是"握手成功、上游已断"的半死状态也能骗过 ``usable`` 检查的。
+        所以每次重试先 ``reset_relay``，再让 ``open()`` 重新 PUT 一条回放源。
+        """
+        seg = self._current
+        if self._closing or seg is None:
+            return
+        if self._open_tries >= self._OPEN_ATTEMPTS:
+            self._give_up(seg)
+            return
+        self._open_tries += 1
+        delay = self._OPEN_DELAYS[min(self._open_tries - 1, len(self._OPEN_DELAYS) - 1)]
+        self._status.setText(
+            f"没连上，正在重试（{self._open_tries + 1}/{self._OPEN_ATTEMPTS + 1}）…"
+        )
+        self._arm_watch(30000)
+        QTimer.singleShot(int(delay * 1000), self._reopen_after_reset)
+
+    def _reopen_after_reset(self) -> None:
+        seg = self._current
+        if self._closing or seg is None:
+            return
+        try:
+            camera_service().reset_relay(self._did)
+        except Exception:  # noqa: BLE001 - 清理失败不该拦住重试
+            pass
+        self._reopen(seg)
+
+    def _give_up(self, seg: RecordSegment) -> None:
+        """自动重试用完了：说清原因（go2rtc 侧原话翻译过），并露出重试按钮。"""
+        self._frame_watch.stop()
+        reason = ""
+        tail = ""
+        try:
+            service = camera_service()
+            reason = service.last_stream_error(self._did)
+            tail = service.tail_go2rtc(8)
+        except Exception:  # noqa: BLE001 - 问不到原因不该再抛一次
+            reason = ""
+        if not reason:
+            reason = (self._view.toolTip() or "").strip()
+        # 写一行到 camera.log：用户只报"看不了"时，这句话 + go2rtc 尾部就是
+        # 唯一能定位到"哪一步断"的证据（界面上那几个字永远是 FFmpeg 的套话）。
+        applog.log(
+            "camera",
+            f"回放打不开 start={_hhmmss(seg.start)} 原因={reason or '(没说)'} "
+            f"go2rtc={tail or '(空)'}",
+        )
+        if reason:
+            self._status.setText(f"画面没出来（{reason}）")
+        else:
+            self._status.setText("画面没出来，点右侧重试")
+        self._retry.show()
 
     # -- 首帧看门狗 ------------------------------------------------------
     def _arm_watch(self, timeout_ms: int) -> None:
@@ -542,11 +648,13 @@ class PlaybackWindow(QWidget):
             return
         if self._view.state == CameraView.PLAYING:
             return
-        reason = (self._view.toolTip() or "").strip()
-        text = "画面没出来，点右侧重试"
+        reason = camera_service().last_stream_error(self._did)
+        if not reason:
+            reason = (self._view.toolTip() or "").strip()
         if reason:
-            text += f"（{reason}）"
-        self._status.setText(text)
+            self._status.setText(f"画面没出来（{reason}）")
+        else:
+            self._status.setText("画面没出来，点右侧重试")
         self._retry.show()
 
     def _on_view_state(self, state: str) -> None:
@@ -556,14 +664,19 @@ class PlaybackWindow(QWidget):
         if state in (CameraView.PLAYING, CameraView.PAUSED):
             self._frame_watch.stop()
             self._retry.hide()
+            self._played_ok = True
             seg = self._current
             self._status.setText(
                 f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒"
             )
         elif state == CameraView.ERROR:
             self._frame_watch.stop()
-            self._status.setText("画面没出来，点右侧重试")
-            self._retry.show()
+            # 从没出过画面 = 这一路根本没打开（多半是 go2rtc 拨号失败），
+            # 自动换隧道重铺源再试；已经播过再断是另一回事，交给用户点重试。
+            if not self._played_ok and self._open_tries < self._OPEN_ATTEMPTS:
+                self._retry_open()
+                return
+            self._give_up(self._current)
 
     def _on_retry(self) -> None:
         """重试按钮：列表没读出来就重读，某一段没播出来就重播那一段。"""
@@ -604,6 +717,16 @@ class PlaybackWindow(QWidget):
         if self._closing or token != self._token:
             return
         if error:
+            # 铺源这一步就失败了（relay 建不起来 / 云端不给票）：换隧道还能救的
+            # 才重试，缺组件、离线这类重试只是让人多等（见 camera.retryable）。
+            seg = self._current
+            if (
+                seg is not None
+                and self._open_tries < self._OPEN_ATTEMPTS
+                and self._can_retry_open(error)
+            ):
+                self._retry_open()
+                return
             self._frame_watch.stop()
             self._status.setText(f"打开失败：{error}")
             self._retry.show()
@@ -611,6 +734,19 @@ class PlaybackWindow(QWidget):
         self._view.play(url)
         # 地址到手之后剩下的就是拨号 + 等 GOP：这一段照样会给超时，重新起表
         self._arm_watch(15000)
+
+    @staticmethod
+    def _can_retry_open(text: str) -> bool:
+        """这种失败换条隧道重来有没有意义。
+
+        离线 / 缺组件 / 凭据不全 / 不是摄像头重试一万次也是同一句话，只会让人
+        多等半分钟；剩下那些（relay、握手、未知流）都是"再试一次就好了"。
+        """
+        low = (text or "").lower()
+        return not any(
+            mark in low
+            for mark in ("离线", "组件", "凭据", "不是摄像头", "缺少设备")
+        )
 
     def _on_finished(self) -> None:
         """段尾（设备按 autoswitchtolive=0 停推）——不自动播下一段。"""

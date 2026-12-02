@@ -29,6 +29,7 @@ from mihome.core.camera import (  # noqa: E402
     CameraSource,
     Go2rtcRuntime,
     RecordSegment,
+    explain_stream_error,
     retryable,
 )
 
@@ -152,6 +153,29 @@ def main() -> int:
     except CameraError as exc:
         check("超时说人话", "设备没有响应" in str(exc), str(exc))
         check("超时可重试", exc.kind == "device_timeout" and retryable(exc), exc.kind)
+
+    # 3.5 go2rtc 侧的真原因：RTSP 只会回 404，原因只写在它自己的日志里
+    import tempfile as _tempfile
+    from datetime import datetime as _dt
+    from pathlib import Path as _Path
+
+    _log = _Path(_tempfile.mkdtemp()) / "go2rtc.log"
+    _stamp = _dt.now().strftime("%H:%M:%S.%f")[:-3]
+    _log.write_text(
+        f'{_stamp} WRN [rtsp] error="streams: 401 Unauthorized" stream=cam_111\n'
+        f'{_stamp} WRN [rtsp] error="streams: miss: read udp [::]:1: i/o timeout" stream=cam_999\n',
+        encoding="utf-8",
+    )
+    rt._log_path = _log
+    _raw = rt.last_stream_error("111")
+    check("读到 go2rtc 侧原因", _raw == "streams: 401 Unauthorized", _raw)
+    check("换票失败说人话", "授权" in explain_stream_error(_raw), explain_stream_error(_raw))
+    check("别的流不串", rt.last_stream_error("222") == "", rt.last_stream_error("222"))
+    check(
+        "握手超时说人话",
+        "没应答" in explain_stream_error(rt.last_stream_error("999")),
+        explain_stream_error(rt.last_stream_error("999")),
+    )
 
     # 4. jump_playback：接口不通时返回 False，不抛
     def boom(method: str, path: str, **kw):
