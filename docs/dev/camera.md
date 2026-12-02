@@ -686,8 +686,26 @@ RTSP 会话**：
    `miss: records timeout`，两种话该给的下一步动作完全不同；
 4. 失败时状态行右侧出现**「重试」**，不用关窗重开。
 
+**读索引前还要把流铺回去（2026-12-02 第二次真机，`unknown stream`）**：上面第 1 步的
+`playbacks().release()` 走远程时会连 relay 一起关，`CameraService.release()` 顺手把
+这条流从 go2rtc 删掉（那是 11-29 的 60 s 卡顿修复）；也可能这条流压根没登记过
+（从监控页进详情、go2rtc 在跑但没这台）。而 `/api/xiaomi/records` 是先用
+`streams.Get(name)` 找流、再挑 `xiaomi://` 前缀的源，**流不在就回
+`unknown stream: cam_<did>`**。所以 `CameraService.prepare_index(client, node)` 成了
+读索引的前置动作（只登记、不取流）：
+
+- 流在且是直播源 → 什么都不做；
+- 流被删了 → 按**它上次走的那条通道**重铺（`old.remote` 决定 LAN / relay；不能拿
+  陈旧的 `127.0.0.1:<已关端口>` 去 PUT）；
+- 现在是回放源（`xiaomipvr://`）→ 换回直播源，否则 API 回 "stream has no xiaomi source"；
+- 从没登记过 → `prepare()` 预置局域网源，没有局域网地址才 `open(remote=True)`。
+
+`records()` 自己只做能力校验（流不在 / 是回放源就给一句能操作的话），不再负责铺源。
+起段那边同理：`PlaybackWindow` 用 `CameraService.lane(did)` 问出直播走的哪条通道，
+`open(..., remote=...)` 跟它保持一致——远程设备拿局域网地址起回放只会等到超时。
+
 **验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 热跳降级 /
-三态探测 / 读索引前让出直播）、`scripts/verify_playback_window.py`（三级懒加载 / 点段走
+三态探测 / 读索引前让出直播 / 铺源四种情形）、`scripts/verify_playback_window.py`（三级懒加载 / 点段走
 open / 在播走热跳 / 关窗换回直播 / 进度与拖动的基线和降级）。
 真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
 

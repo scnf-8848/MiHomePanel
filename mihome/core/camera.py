@@ -420,6 +420,10 @@ class Go2rtcRuntime:
         #: 是"配置里有哪些源"（重启时要写进 yaml），这里只记当前 go2rtc 认识的。
         #: 关中继后会把这台设备从这儿摘掉（流也删掉），下次取址要重新 PUT。
         self._live: set[str] = set()
+        #: 这些流现在是**回放源**（``xiaomipvr://``），不是直播源。读索引要求源是
+        #: ``xiaomi://``（见补丁里的 ``apiRecords``），所以要区分一下：不然回放中
+        #: 想重读列表会得到一句 "stream has no xiaomi source"。
+        self._pvr: set[str] = set()
         #: ``/api/streams`` 的增删串行化：``release`` 的删除和别处的取址可能来自
         #: 不同线程，同一条流两次并发 PUT 会留下半条配置。
         self._api_lock = threading.Lock()
@@ -492,6 +496,14 @@ class Go2rtcRuntime:
     def has_stream(self, did: str) -> bool:
         """这个进程里现在有没有这条流（配置里登记过不算，得真被 PUT 进去）。"""
         return self.stream_name(did) in self._live
+
+    def is_playback(self, did: str) -> bool:
+        """这条流现在是回放源（``xiaomipvr://``）还是直播源。
+
+        读索引的 ``/api/xiaomi/records`` 只认 ``xiaomi://`` 前缀，拿回放源去问会
+        回 "stream has no xiaomi source"；调用方据此决定要不要先换回直播源。
+        """
+        return self.stream_name(did) in self._pvr
 
     def _api(self, method: str, **params: str) -> int:
         """打一次 ``/api/streams``，返回 HTTP 状态码；连不上就抛 OSError。"""
@@ -646,6 +658,10 @@ class Go2rtcRuntime:
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 raise CameraError(f"登记取流源失败：{exc}", "go2rtc") from exc
             self._live.add(name)
+            if playback:
+                self._pvr.add(name)
+            else:
+                self._pvr.discard(name)
         return self.url(src.did)
 
     def set_live(self, did: str) -> None:
@@ -675,6 +691,7 @@ class Go2rtcRuntime:
             except (urllib.error.URLError, OSError, TimeoutError):
                 return  # 问不出来就保持原样，下次取址会按新源覆盖
             self._live.discard(name)
+            self._pvr.discard(name)
 
     # -- 配置 ------------------------------------------------------------
     def _stream_url(self, src: CameraSource) -> str:
@@ -1343,16 +1360,70 @@ class CameraService:
         return True
 
     # -- 存储卡回放 ------------------------------------------------------
+    def prepare_index(self, client: Any, node: Any) -> None:
+        """读索引前把这一路重新铺回 go2rtc（只登记，不取流）。
+
+        为什么非要有这一步：``GET /api/xiaomi/records`` 是先用 ``streams.Get(name)``
+        找流、再在源里挑 ``xiaomi://`` 前缀的地址（见补丁 ``apiRecords``）。流不在
+        就直接回 ``unknown stream: cam_<did>``。而流很容易不在——
+
+        * 关掉详情页画面时会 ``playbacks().release()``，走远程的那台连 relay 一起关，
+          ``CameraService.release`` 顺手把流删了（2026-11-29 的 60 s 卡顿修复）；
+        * 刚点开回放窗口、详情页还没起过流，进程里根本没有这条流。
+
+        所以要按节点重建：优先局域网（``prepare`` 是零成本的预置），没有局域网
+        地址才走远程（会建 relay）。走远程还是局域网看它上次是什么——不能拿陈旧的
+        远程地址去 PUT，relay 一关那个端口就没人听了。
+        """
+        did = str(getattr(node, "did", "") or "")
+        if not did:
+            raise CameraError("缺少设备 did", "unknown_device")
+        rt = self._runtime
+        with self._lock:
+            if rt is None or not rt.running:
+                # 进程没起来：prepare 会顺手拉起（找不到二进制 / 没局域网地址时返回 0）
+                if self.prepare(client, [node]):
+                    return
+                self.open(client, node, remote=True)
+                return
+            if rt.has_stream(did) and not rt.is_playback(did):
+                return  # 已经在，而且是直播源：读索引直接可用
+            old = next((s for s in rt.sources if s.did == did), None)
+            if old is not None:
+                # 登记过（现在被删了 / 被换成回放源）：按它原来的通道重建
+                self.open(client, node, remote=old.remote)
+                return
+            if self.prepare(client, [node]) and rt.has_stream(did):
+                return
+            self.open(client, node, remote=True)
+
+    def lane(self, did: str) -> bool:
+        """这一路现在走的是远程中继吗（``True`` = 远程）。
+
+        回放的 ``open(playback=...)`` 必须跟直播走同一条通道：拿局域网地址去起一段
+        远程设备的回放，只会等到超时。窗口在开段前问一次这里，别自己猜。
+        """
+        rt = self._runtime
+        if rt is None:
+            return False
+        src = next((s for s in rt.sources if s.did == did), None)
+        return bool(getattr(src, "remote", False)) if src is not None else False
+
     def records(self, did: str) -> list[RecordSegment]:
         """读这台设备的存储卡录像索引（一次读全，实测 0.75 秒 / 覆盖 5.9 天）。
 
         只读索引、不取流：go2rtc 那边建一条短连接读完就关，占用观看位一两秒。
+        调用前应保证流已登记且是直播源（见 ``prepare_index``）。
         """
         rt = self._runtime
         if rt is None or not rt.running:
             raise CameraError("取流服务没有在运行", "not_running")
         if not did:
             raise CameraError("缺少设备 did", "unknown_device")
+        if not rt.has_stream(did):
+            raise CameraError("取流服务里没有这一路，先重新打开画面", "unknown_stream")
+        if rt.is_playback(did):
+            raise CameraError("这一路正在放回放，先停下再重读列表", "busy_playback")
         with self._lock:
             # 有人正在看这一路（详情页的实时画面）：先把生产者掐掉再读。
             # 不掐的话设备要同时服务两条 MISS 会话，索引请求会石沉大海——2026-12-02

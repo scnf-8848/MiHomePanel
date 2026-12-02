@@ -293,6 +293,10 @@ class PlaybackWindow(QWidget):
     # -- 列表 ------------------------------------------------------------
     def reload(self) -> None:
         """重新读一次索引（整张卡 0.75 秒，不需要分页）。"""
+        # 正在放的时候重读：读索引要求这一路是直播源，`prepare_index` 会把源换
+        # 回去，播放器随即收到断流。与其让它自己报错，不如先停回空态。
+        if self._view.state in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED):
+            self._view.stop()
         self._tree.clear()
         self._records = []
         self._by_day = {}
@@ -305,7 +309,11 @@ class PlaybackWindow(QWidget):
     def _load_worker(self, token: int) -> None:
         service = camera_service()
         try:
-            self._ensure_runtime(service)
+            # 光确保进程在跑不够：流本身可能已经不在了（关详情页画面时
+            # ``playbacks().release()`` 走远程会连 relay 一起关、顺手删掉这条流），
+            # 那样 go2rtc 只会回一句 "unknown stream: cam_<did>"。读索引要求流在、
+            # 而且源是 ``xiaomi://``，所以先按节点把它重新铺回去（只登记、不取流）。
+            service.prepare_index(self._client, self._node)
             records = service.records(self._did)
         except CameraError as exc:
             self._loaded.emit(token, None, str(exc))
@@ -314,18 +322,6 @@ class PlaybackWindow(QWidget):
             self._loaded.emit(token, None, f"{type(exc).__name__}: {exc}")
             return
         self._loaded.emit(token, records, "")
-
-    def _ensure_runtime(self, service: Any) -> None:
-        """go2rtc 可能还没起来（用户没看过画面就来开回放）。
-
-        先按局域网登记一条源把进程拉起来；设备不在局域网时走远程取一次地址——
-        这两步都**不取流**（go2rtc 的 producer 是按需拨号的）。
-        """
-        if service.epoch:
-            return
-        if service.prepare(self._client, [self._node]):
-            return
-        service.open(self._client, self._node, remote=True)
 
     def _on_loaded(self, token: int, records: object, error: str) -> None:
         if self._closing or token != self._load_token:
@@ -425,8 +421,13 @@ class PlaybackWindow(QWidget):
 
     def _open_worker(self, token: int, seg: RecordSegment) -> None:
         try:
-            url = camera_service().open(
-                self._client, self._node, playback=(seg.start, seg.duration)
+            service = camera_service()
+            # 跟直播走同一条通道：远程设备拿局域网地址起回放只会等到超时。
+            url = service.open(
+                self._client,
+                self._node,
+                remote=service.lane(self._did),
+                playback=(seg.start, seg.duration),
             )
         except CameraError as exc:
             self._opened.emit(token, "", str(exc))

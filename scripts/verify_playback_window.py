@@ -71,12 +71,19 @@ class FakeService:
         self.calls.append(("prepare",))
         return 1
 
+    def prepare_index(self, client, node):
+        self.calls.append(("prepare_index",))
+
+    def lane(self, did):
+        self.calls.append(("lane", did))
+        return False
+
     def records(self, did):
         self.calls.append(("records", did))
         return list(self._records)
 
     def open(self, client, node, *, remote=False, playback=None, guard=None):
-        self.calls.append(("open", playback))
+        self.calls.append(("open", playback, remote))
         return "rtsp://127.0.0.1:8554/cam_111"
 
     def jump_playback(self, did, start, duration):
@@ -115,6 +122,13 @@ def main() -> int:
         pump(app, 1.5)
         tree = win._tree
         check("读到索引", ("records", "111") in service.calls, str(service.calls))
+        # 流可能已经被 release 摘掉了（远程还会连 relay 一起关），读索引前必须重铺一遍
+        at = next(i for i, c in enumerate(service.calls) if c[0] == "records")
+        check(
+            "先铺源再读索引",
+            any(c[0] == "prepare_index" for c in service.calls[:at]),
+            str(service.calls),
+        )
         check("天节点 2 个", tree.topLevelItemCount() == 2, str(tree.topLevelItemCount()))
 
         day0 = tree.topLevelItem(0)
@@ -143,6 +157,12 @@ def main() -> int:
                 str(opened),
             )
             check("地址交给播放器", bool(played), str(played))
+            # 通道要跟直播一致，不然远程设备会拿一个局域网地址去起回放（必然超时）
+            check(
+                "起段沿用直播通道",
+                bool(opened) and opened[0][2] is False,
+                str(opened),
+            )
 
             if len(seg_items) > 1:
                 win._on_item_clicked(seg_items[1], 0)

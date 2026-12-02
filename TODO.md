@@ -113,6 +113,26 @@
 
 ## 最近完成（2026-11-15 ~ 12-02）
 
+- **回放读索引前先把流铺回去（2026-12-02 真机反馈）**：现象从 `timed out` 变成了
+  `unknown stream: cam_<did>`。根因是上一轮"让出直播"的副作用——`playbacks().release()`
+  走远程时会连 relay 一起关，`CameraService.release()` 顺手把这条流从 go2rtc 删掉；
+  也可能这条流压根没登记过（go2rtc 在跑、但没这台）。而 `/api/xiaomi/records` 先用
+  `streams.Get(name)` 找流，流不在直接回 `unknown stream`。
+  改法：新增 `CameraService.prepare_index(client, node)` 作为读索引的**前置动作**（只
+  登记、不取流）：流在且是直播源就不动；被删了就按**上次走的那条通道**重铺（`old.remote`
+  决定局域网 / relay，不拿已关端口去 PUT）；是回放源（`xiaomipvr://`）就换回直播源
+  （否则 API 回 "stream has no xiaomi source"）；从没登记过就 `prepare()` 预置、没有
+  局域网地址才 `open(remote=True)`。`records()` 只留能力校验，报错改成能操作的话
+  （"先重新打开画面" / "先停下再重读列表"）。另外 `PlaybackWindow` 起段改用
+  `CameraService.lane(did)` 跟直播走同一条通道——远程设备拿局域网地址起回放必然超时。
+  顺带：Qt 启动时那句 `QWindowsWindow::setDarkBorderToWindow: Unable to set light
+  window border.` 是 Win10 的 DWM 不认 `DWMWA_USE_IMMERSIVE_DARK_MODE`、Qt 回退浅色
+  边框时报的，纯外观噪声（我们本来只自绘边框），`applog` 里按整句前缀过滤掉。
+  门禁：全套 72 个 verify 0 失败（`verify_camera_playback` 33→41 项、
+  `verify_playback_window` 17→19 项），ruff F,E9 干净。本机起真实例验过：未登记时回
+  `unknown stream`，PUT 一条 `xiaomi://` 之后同一个请求换成了云端的 `401`（说明流查找
+  这一步过了）。
+
 - **回放窗口三处体验修正（2026-12-02 真机反馈）**：① **读索引卡 20 秒**——根因是设备
   同一时刻只认一条 MISS 会话，详情页直播正推着的时候另开一条读索引，设备零响应，界面
   只剩 `读取失败：timed out`。改法：打开回放窗口时详情页先把自播画面停掉（**在建窗口

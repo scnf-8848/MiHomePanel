@@ -67,6 +67,16 @@ def log(name: str, message: str) -> None:
         pass
 
 
+#: Qt 内部那些"一定会出现、且没有副作用"的告警。只按整句前缀匹配，不做模糊过滤——
+#: 真出问题时的行必须照常落盘。
+_QT_KNOWN_NOISE = (
+    # Qt 6.7+ 会给空闲窗口找补一个"深色窗框"（DwmSetWindowAttribute +
+    # DWMWA_USE_IMMERSIVE_DARK_MODE）。Win10 的 DWM 不认这个属性，Qt 回退到浅色
+    # 边框时打一句警告。我们本来就自绘无边框窗口，这句纯噪声（2026-12-02 用户问过）。
+    "QWindowsWindow::setDarkBorderToWindow:",
+)
+
+
 def install_qt_handler() -> None:
     """接管 Qt 消息，Warning 及以上写进 ``logs/qt.log``。重复调用无副作用。"""
     global _qt_installed
@@ -86,6 +96,8 @@ def install_qt_handler() -> None:
     def handler(msg_type, _context, message: str) -> None:
         tag = levels.get(msg_type)
         if tag is None:
+            return
+        if message.startswith(_QT_KNOWN_NOISE):
             return
         log("qt", f"{tag}  {message}")
         # 控制台调试时仍希望能看见（devnull 时 write 是空操作）

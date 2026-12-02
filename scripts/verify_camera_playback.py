@@ -213,6 +213,75 @@ def main() -> int:
     svc4.records("111")
     check("没人看时不动直播", events == [], str(events))
 
+    # 8. 读索引前把流重新铺回去。真机上的 "unknown stream: cam_<did>" 就是这么来的：
+    #    关详情页画面时 release 会把走远程那台的流删掉（连 relay 一起关），
+    #    窗口再去读索引，go2rtc 里已经没这条流了。
+    class FakeNode:
+        did = "111"
+        model = "chuangmi.camera.069a01"
+        name = "测试摄像头"
+        online = True
+        localip = "192.0.2.9"
+
+    svc5 = cam.CameraService()
+    rt5 = new_runtime()
+    rt5._api = lambda method, **params: 200  # type: ignore[method-assign]
+    svc5._runtime = rt5
+    steps: list[tuple] = []
+    svc5.prepare = lambda client, nodes: steps.append(("prepare",)) or 1  # type: ignore[method-assign]
+    svc5.open = (  # type: ignore[method-assign]
+        lambda client, node, *, remote=False, playback=None, guard=None:
+        steps.append(("open", remote, playback)) or "rtsp://127.0.0.1:8554/cam_111"
+    )
+
+    rt5._live.add("cam_111")
+    svc5.prepare_index(None, FakeNode())
+    check("流已在就什么都不动", steps == [], str(steps))
+
+    rt5._live.discard("cam_111")
+    rt5._sources["111"] = lan
+    steps.clear()
+    svc5.prepare_index(None, FakeNode())
+    check("流被删了就按局域网重铺", steps == [("open", False, None)], str(steps))
+
+    # 远程那台：不能拿陈旧的 127.0.0.1 端口去 PUT（relay 已经关了），要重新建
+    rt5._sources["111"] = CameraSource(
+        did="111",
+        model="chuangmi.camera.069a01",
+        localip="192.0.2.9",
+        remote=True,
+        host="127.0.0.1",
+        port=32110,
+    )
+    steps.clear()
+    svc5.prepare_index(None, FakeNode())
+    check("远程设备按远程重铺", steps == [("open", True, None)], str(steps))
+
+    # 正在放回放时重读列表：源是 xiaomipvr，得先换回直播源
+    rt5._live.add("cam_111")
+    rt5._pvr.add("cam_111")
+    steps.clear()
+    svc5.prepare_index(None, FakeNode())
+    check("回放源换回直播源", steps == [("open", True, None)], str(steps))
+
+    rt5._pvr.discard("cam_111")
+    rt5._live.discard("cam_111")
+    try:
+        svc5.records("111")
+        check("没流时不去问设备", False)
+    except CameraError as exc:
+        check("没流时给可操作的话", "重新打开画面" in str(exc), str(exc))
+
+    # 回放标记跟着换源 / 删流走，不然读索引会一直以为在放回放
+    rt5._pvr.add("cam_111")
+    rt5._live.add("cam_111")
+    check("认得回放源", rt5.is_playback("111") is True)
+    rt5.set_source(lan)
+    check("换回直播就清标记", rt5.is_playback("111") is False)
+    rt5._pvr.add("cam_111")
+    rt5.drop_source("111")
+    check("删流就清标记", rt5.is_playback("111") is False)
+
     print(f"\n{OK} OK / {FAIL} FAIL")
     return 0 if FAIL == 0 else 1
 
