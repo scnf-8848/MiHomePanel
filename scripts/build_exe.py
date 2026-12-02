@@ -98,12 +98,16 @@ def resolve_go2rtc(explicit: str) -> Path:
     if patched:
         text = record.read_text(encoding="utf-8", errors="replace")
         has_ptz = "ptz" in text
+        has_pvr = "playback" in text
         log(
             "  本地补丁：有（首帧约 2 秒"
-            + ("，含云台）" if has_ptz else "；**没有云台补丁**，详情页不会建方向盘）")
+            + ("，含云台" if has_ptz else "；**没有云台补丁**，详情页不会建方向盘")
+            + ("，含存储卡回放）" if has_pvr else "；**没有回放补丁**，详情页会提示回放不可用）")
         )
+        if not has_pvr:
+            log("  提醒：回放要 scripts/build_go2rtc.py 的四补丁构建。")
     else:
-        log("  本地补丁：没有（首帧 4.8–6.3 秒，也没有云台）")
+        log("  本地补丁：没有（首帧 4.8–6.3 秒，也没有云台、没有回放）")
         log("  提醒：装的是官方构建，打出去别人也是 5 秒。要 2 秒先跑 build_go2rtc.py。")
     return binary
 

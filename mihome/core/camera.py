@@ -1235,18 +1235,21 @@ class CameraService:
         self._ptz_ok = bool(reply.get("ok"))
         return self._ptz_ok
 
-    def playback_supported(self) -> bool:
-        """这个 go2rtc 构建带不带存储卡回放接口。
+    def playback_state(self) -> str:
+        """这个 go2rtc 构建带不带存储卡回放接口：``"yes"`` / ``"no"`` / ``"idle"``。
 
         只有四补丁的自建构建有（``go2rtc-playback.patch``）。官方构建没有这条
         路由（404），界面据此给出明确提示，而不是让用户点到一半才发现。
-        跟云台一样按构建缓存一次，但连不上不缓存。
+
+        ``"idle"`` 是"取流服务还没起来、问不出来"，**不等于不支持**——这两种
+        情况该跟用户说的话完全不同（一个要他换组件，一个只要等画面出来），
+        所以必须分开。跟云台一样按构建缓存一次，但 idle 与探测失败都不缓存。
         """
         if self._playback_ok is not None:
-            return self._playback_ok
+            return "yes" if self._playback_ok else "no"
         rt = self._runtime
         if rt is None or not rt.running or not rt.api_port:
-            return False
+            return "idle"
         # 故意用一个不存在的流名：带这条路由时会回 200 + {"ok":false}，
         # 官方构建回 404。这样不会顺便去碰任何真实设备。
         url = f"http://127.0.0.1:{rt.api_port}/api/xiaomi/records?name=__probe__"
@@ -1256,11 +1259,16 @@ class CameraService:
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 self._playback_ok = False
-            return False
+                return "no"
+            return "idle"
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-            return False
+            return "idle"
         self._playback_ok = True
-        return True
+        return "yes"
+
+    def playback_supported(self) -> bool:
+        """只要"能回放"这一个答案时的快捷方式（``playback_state() == "yes"``）。"""
+        return self.playback_state() == "yes"
 
     def ptz(self, did: str, op: int) -> bool:
         """发一条云台指令（1 左 / 2 右 / 3 上 / 4 下 / 5 校准），返回是否受理。

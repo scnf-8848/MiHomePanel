@@ -642,14 +642,29 @@ RTSP 会话**：
 底层 `net.Conn` 上，cs2 的 worker 一超时就退出，整条连接废掉（之后写命令全失败）。
 所以列表是数据驱动的，不提供自由输入时间。
 
+**组件版本要对得上（2026-12-02 真机踩过）**：补丁进了源码不等于机器上的 exe 有这条
+路由。开发机装的是 12-01 那份（三个补丁、只有云台），点「录像回放」直接弹"不可用"——
+**提示是对的**，`<data>/go2rtc/go2rtc.exe` 里搜不到 `api/xiaomi/records` /
+`xiaomipvr`。换组件：`python scripts/install_go2rtc.py --patched --force`，或者直接
+把 Release 里那份 exe + `BUILD.txt` 拷进 `<data>/go2rtc/`。核对办法：`BUILD.txt` 的
+`patches=` 末尾要有 `go2rtc-playback.patch`，sha1 段最后一段是补丁的 sha1 前 8 位。
+
+探测分三态（`CameraService.playback_state()`），**别把"没起来"说成"不支持"**：
+
+| 答案 | 什么情况 | 界面怎么说 |
+|---|---|---|
+| `yes` | 路由在（200 + `{"ok":false}`，故意用不存在的流名，不碰真设备） | 开窗口 |
+| `no` | 路由 404 = 旧构建 / 官方构建，**按构建缓存一次** | 提示换组件并给出命令 |
+| `idle` | go2rtc 还没起（`_runtime` 为空 / 没端口）或探测超时，**不缓存** | 让用户等画面出来再点 |
+
 **窗口**：`ui/playback_window.py`，左侧「天 → 小时 → 分钟段」三级懒加载（8531 段不能
 一次全建），右侧 `CameraView` 走 `set_stage_mode(True)` 撑满。播到段尾设备按
 `autoswitchtolive=0` 自己停，`CameraView` 新增的 `finished` 信号据此显示"已播完"，
 **不自动播下一段**——主场景是按小时跳着找事件，不是连续看。
 
-**验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 热跳降级）、
-`scripts/verify_playback_window.py`（三级懒加载 / 点段走 open / 在播走热跳 / 关窗换回直播）。
-真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
+**验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 热跳降级 /
+三态探测）、`scripts/verify_playback_window.py`（三级懒加载 / 点段走 open / 在播走热跳 /
+关窗换回直播）。真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
 
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
 

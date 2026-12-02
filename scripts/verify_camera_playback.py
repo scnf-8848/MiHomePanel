@@ -3,11 +3,13 @@
 
 跑法：``.venv/Scripts/python.exe -X utf8 scripts/verify_camera_playback.py``
 
-覆盖三件事：
+覆盖这几件事：
 1. ``_playback_url`` 把同一路直播源换成 ``xiaomipvr://``，参数插在 ``?`` 之后，
    远程源（127.0.0.1 relay）也照样能换。
 2. ``set_source(playback=...)`` 真的把回放地址 PUT 出去，而 ``set_live`` 换回来。
 3. ``records`` 解析索引、``jump_playback`` 在没有回放流时返回 False（不抛）。
+4. ``playback_state`` 的三种答案：服务没起来是 ``idle``（不是"不支持"），
+   404 是 ``no`` 且按构建缓存，200 是 ``yes``，探测超时回到 ``idle`` 不缓存。
 """
 
 from __future__ import annotations
@@ -141,6 +143,57 @@ def main() -> int:
     # 5. RecordSegment 边界
     check("end 计算", RecordSegment(100, 61).end == 161)
     check("默认非事件", RecordSegment(100, 60).event is False)
+
+    # 6. playback_state 三态：没起来 ≠ 不支持（2026-12-02 真机踩到过——
+    #    旧组件装着的机器上提示是对的，但服务没起来时也会给同一句话，
+    #    把人引到"重装组件"上去）
+    from mihome.core import camera as cam
+
+    svc = cam.CameraService()
+    check("没起服务 = idle", svc.playback_state() == "idle")
+    check("idle 不算支持", svc.playback_supported() is False)
+
+    real_urlopen = cam.urllib.request.urlopen
+
+    def fake_404(url, timeout=None):
+        raise cam.urllib.error.HTTPError(url, 404, "not found", None, None)
+
+    def fake_ok(url, timeout=None):
+        class _R:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok":false,"error":"unknown stream"}'
+
+        return _R()
+
+    try:
+        svc._runtime = new_runtime()
+        cam.urllib.request.urlopen = fake_404  # type: ignore[assignment]
+        check("404 = no（官方构建）", svc.playback_state() == "no")
+        cam.urllib.request.urlopen = fake_ok  # type: ignore[assignment]
+        check("no 按构建缓存", svc.playback_state() == "no")
+
+        svc2 = cam.CameraService()
+        svc2._runtime = new_runtime()
+        check("200 = yes（带补丁）", svc2.playback_state() == "yes")
+        check("yes → playback_supported", svc2.playback_supported() is True)
+
+        def fake_timeout(url, timeout=None):
+            raise TimeoutError("timed out")
+
+        svc3 = cam.CameraService()
+        svc3._runtime = new_runtime()
+        cam.urllib.request.urlopen = fake_timeout  # type: ignore[assignment]
+        check("探测超时 = idle", svc3.playback_state() == "idle")
+        cam.urllib.request.urlopen = fake_ok  # type: ignore[assignment]
+        check("超时不缓存，回头再问就 yes", svc3.playback_state() == "yes")
+    finally:
+        cam.urllib.request.urlopen = real_urlopen  # type: ignore[assignment]
 
     print(f"\n{OK} OK / {FAIL} FAIL")
     return 0 if FAIL == 0 else 1

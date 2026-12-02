@@ -643,12 +643,25 @@ class DetailDialog(QDialog):
             win.raise_()
             win.activateWindow()
             return
-        if not camera_service().playback_supported():
+        # 三态：没起来 ≠ 不支持。前者让用户等一下，后者才要他换组件——
+        # 混成一句话会把人引到"重装"上去，而其实只是还没开始取流。
+        state = camera_service().playback_state()
+        if state == "idle":
+            notice(
+                self,
+                "录像回放要等取流服务起来",
+                "取流服务还没启动，等画面出来再点一次「录像回放」。",
+                self._p,
+            )
+            return
+        if state == "no":
             notice(
                 self,
                 "录像回放不可用",
-                "当前取流组件（go2rtc）不带存储卡回放接口。\n"
-                "只有带回放补丁的自建构建才有；官方构建或旧版本需要重新安装组件。",
+                "当前取流组件（go2rtc）是旧版本，不带存储卡回放接口。\n"
+                "换成带补丁的组件即可，装一次以后不用再管：\n"
+                "源码运行：python scripts/install_go2rtc.py --patched --force\n"
+                "安装包版：装最新安装包（组件跟着安装包走）。",
                 self._p,
             )
             return
