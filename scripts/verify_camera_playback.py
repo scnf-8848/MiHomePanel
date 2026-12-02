@@ -229,12 +229,14 @@ def main() -> int:
     rt4.records = lambda did: [RecordSegment(100, 60)]  # type: ignore[method-assign]
     svc4._runtime = rt4
     svc4.records("111")
-    check("有人在看时先让出直播", events == [("detach", "111")], str(events))
+    check("读索引前先让出直播", events == [("detach", "111")], str(events))
 
+    # 没消费者也要让出：只按"有没有消费者"判断会漏掉"刚停画面、producer 还挂着"
+    # 的那几秒，设备那边 MISS 会话还在，索引请求照样石沉大海（2026-12-02 真机）。
     events.clear()
     rt4.consumers_of = lambda did: 0  # type: ignore[method-assign]
     svc4.records("111")
-    check("没人看时不动直播", events == [], str(events))
+    check("没消费者也让出一次", events == [("detach", "111")], str(events))
 
     # 8. 读索引前把流重新铺回去。真机上的 "unknown stream: cam_<did>" 就是这么来的：
     #    关详情页画面时 release 会把走远程那台的流删掉（连 relay 一起关），

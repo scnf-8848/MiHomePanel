@@ -113,8 +113,13 @@ def retryable(exc: CameraError) -> bool:
     return exc.kind not in _NO_RETRY_KINDS
 
 
-# 2026-12-02 起**只走远程中继**：局域网直连那条路（探测 + 直连 URL + lan_first 回落）
+#: 2026-12-02 起**只走远程中继**：局域网直连那条路（探测 + 直连 URL + lan_first 回落）
 # 整条删掉了（用户定的）。``CameraSource.localip`` 只作为设备信息留着。
+
+#: 界面不再观看之后，relay 还留多久（秒）。只走远程之后每条 relay 都要现做云端
+#: 授权 + 2–4 秒 UDP 握手，"关掉页面又点开"是最常见的动作，留个窗口让重开直接
+#: 复用隧道。代价是这段时间里仍占着设备的一个观看位（设备上限 3 路）。
+RELAY_IDLE_SECONDS = 120.0
 
 def _exe_name() -> str:
     return "go2rtc.exe" if sys.platform == "win32" else "go2rtc"
@@ -902,6 +907,8 @@ class CameraService:
         #: 3 个观看位的限制，但那是设备侧的，不同设备之间互不相干。
         #: 端口由 ``relay._bind_udp`` 从 32108 往后找空位，多条会话天然不撞。
         self._relays: dict[str, relay.RelaySession] = {}
+        #: ``release`` 之后 relay 还留着的定时器（见 ``_idle_relay``）
+        self._idle_relays: dict[str, threading.Timer] = {}
         # 详情页与卡片墙会从不同线程调 open/release（墙面取址在工作线程）。
         # ``open`` 可能阻塞数秒，串行是预期——宁可让墙面多等一会儿，也不能让
         # 两条会话同时改 go2rtc 的源、互相把 relay 抢掉。
@@ -1088,6 +1095,8 @@ class CameraService:
         """
         session = self._relays.get(did)
         if session is not None and session.usable:
+            # 闲置到期前又被打开：把那个关闭定时器撤掉，别刚复用就被关
+            self._cancel_idle_relay(did)
             timing.mark("复用 relay 会话", f"port={session.port}")
             return session
         self._close_relay(did)
@@ -1113,6 +1122,7 @@ class CameraService:
     def _close_relay(self, did: str = "") -> None:
         """关掉一条远程会话；``did`` 为空时全部关掉（程序退出 / 停服务）。"""
         if did:
+            self._cancel_idle_relay(did)
             session = self._relays.pop(did, None)
             if session is not None:
                 timing.mark("释放 relay 会话", did)
@@ -1120,19 +1130,24 @@ class CameraService:
             return
         for key in list(self._relays):
             self._close_relay(key)
+        for key in list(self._idle_relays):
+            self._cancel_idle_relay(key)
 
     def release(self, did: str = "") -> None:
         """界面不再观看（关闭详情页 / 闲置释放）：放掉这台设备的远程会话。
 
-        局域网路径不经过这里——go2rtc 的会话由播放器断开自然结束。
         ``did`` 为空 = 全部放掉（退出前的统一收尾）。
 
-        **关中继的同时把这条流从 go2rtc 里删掉**（2026-11-29 实测）：中继一断，
-        那条源的生产者就废了——它的 CS2 连的是已经关掉的端口，而源 URL 一个字
-        没变，下一次取流会命中"复用现有流"，消费者一个包都收不到，要等 60 s
-        才自己缓过来（实测 62.6 s）。以前是重启整个进程来清（0.85 s，还会把
-        别人的画面一起掐断），现在换成单流级 DELETE（实测 27 ms）：生产者跟着停，
-        别的路一个包都不掉，下次取址再 PUT 一条新的。
+        **流立刻删、隧道留一小会儿**（2026-12-02 晚改）：只走远程之后，每条 relay
+        都要现做云端授权 + 2–4 秒 UDP 握手，而"关掉页面又点开"是最常见的动作。
+        所以这里只把流从 go2rtc 删掉（为什么要删见下），relay 走 ``_idle_relay``
+        挂一个 TTL，期间重开直接复用——重复打开从 6–10 秒变成 3–4 秒。
+
+        **为什么流要立刻删**（2026-11-29 实测）：中继一断，那条源的生产者就废了
+        ——它的 CS2 连的是已经关掉的端口，而源 URL 一个字没变，下一次取流会命中
+        "复用现有流"，消费者一个包都收不到，要等 60 s 才自己缓过来（实测 62.6 s）。
+        现在换成单流级 DELETE（实测 27 ms）：生产者跟着停，别的路一个包都不掉，
+        下次取址再 PUT 一条新的。
 
         删除放在服务锁里**同步**做：后台删会和"用户马上又点开"撞车——PUT 刚把
         新流建好，迟到的 DELETE 又把它删了。
@@ -1143,10 +1158,45 @@ class CameraService:
                 return
             if did not in self._relays:
                 return
-            self._close_relay(did)
             runtime = self._runtime
             if runtime is not None and runtime.running:
                 runtime.drop_source(did)
+            self._idle_relay(did)
+
+    def reset_relay(self, did: str) -> None:
+        """立刻关掉这一路的 relay（不等闲置 TTL），并把流一起删掉。
+
+        读索引重试前要用它：``release()`` 现在会把 relay 留 120 秒，而重试要的正是一条
+        **新**隧道——半死的会话（握手完成、上游已断）在上面再试一次只会再超时。
+        """
+        with self._lock:
+            runtime = self._runtime
+            if runtime is not None and runtime.running:
+                runtime.drop_source(did)
+            self._close_relay(did)
+
+    def _idle_relay(self, did: str) -> None:
+        """让一条 relay 闲置 ``RELAY_IDLE_SECONDS`` 秒后再关（调用方持锁）。"""
+        self._cancel_idle_relay(did)
+        timer = threading.Timer(RELAY_IDLE_SECONDS, self._expire_relay, args=(did,))
+        timer.daemon = True
+        self._idle_relays[did] = timer
+        timer.start()
+        timing.mark("relay 转入闲置", f"{did} · {RELAY_IDLE_SECONDS:.0f} 秒后关")
+
+    def _cancel_idle_relay(self, did: str) -> None:
+        timer = self._idle_relays.pop(did, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _expire_relay(self, did: str) -> None:
+        with self._lock:
+            if self._idle_relays.pop(did, None) is None:
+                return  # 期间被重开或已经被收掉
+            if did not in self._relays:
+                return
+            timing.mark("relay 闲置到期", did)
+            self._close_relay(did)
 
     def _stop_runtime(self) -> None:
         if self._runtime is not None:
@@ -1307,12 +1357,23 @@ class CameraService:
         if rt.is_playback(did):
             raise CameraError("这一路正在放回放，先停下再重读列表", "busy_playback")
         with self._lock:
-            # 有人正在看这一路（详情页的实时画面）：先把生产者掐掉再读。
-            # 不掐的话设备要同时服务两条 MISS 会话，索引请求会石沉大海——2026-12-02
-            # 真机就是卡在这儿，界面上只剩一句"读取失败：timed out"。
-            if rt.has_stream(did) and rt.consumers_of(did):
+            # 读索引必须独占这条 MISS 会话：设备同一时刻只认一条，另开一条去读
+            # 就是 20 秒零响应。所以不看"有没有消费者"，直接把流 DELETE + PUT
+            # 一遍（实测 27 ms，没有消费者的流不会拨号）——只看消费者会漏掉
+            # "刚停了画面、producer 还挂着"的那几秒（2026-12-02 真机就卡在这）。
+            if rt.has_stream(did):
                 rt.detach(did)
             return rt.records(did)
+
+    def is_playback(self, did: str) -> bool:
+        """这一路现在是不是回放源。
+
+        回放窗口用它决定"换段"怎么走：已经是回放源就优先热跳，不要 DELETE+PUT
+        重起一条——重起等于新开一条 MISS 会话，设备同一时刻只认一条，新的那条会
+        一直卡在初连直到超时（2026-12-02 真机表现是"回放一直在加载"）。
+        """
+        rt = self._runtime
+        return bool(rt is not None and rt.running and rt.is_playback(did))
 
     def jump_playback(self, did: str, start: int, duration: int) -> bool:
         """在当前回放流上直接换段（热跳，实测 0.46–0.53 秒）。

@@ -502,8 +502,9 @@ class DetailDialog(QDialog):
         self._cam_live = False
         #: 卡片墙已经把一条正在播的会话交给了本页：不再重新 open
         self._cam_adopted = False
-        #: 自动起流只做一次（singleShot 理论上只触发一次，adopt 竞态下挡住重复 open）
-        self._cam_auto_started = False
+        #: 打开回放前正在看实时画面：关回放窗口时把画面接回来（2026-12-02 起
+        #: 详情页不再自动播，所以"没在播"时关窗口什么都不做，不替用户占观看位）
+        self._cam_resume_after_playback = False
         # 取流要起 go2rtc 子进程（实测 0.85s），放后台线程做，结果用队列回主线程。
         # 不用跨线程信号：窗口关掉之后线程还在跑，回调到已销毁的控件会出事。
         self._cam_url = ""
@@ -608,11 +609,11 @@ class DetailDialog(QDialog):
         host.addWidget(self._ptz, 0, Qt.AlignHCenter)
         self._ptz_host.hide()
         lay.addWidget(self._ptz_host, 0, Qt.AlignHCenter)
-        # 打开详情页就自动起流（对齐另一种桌面端的行为）：一次会话级预热，
-        # 直接在后台建立连接并接画面。代价是占一个观看位 + 走上行带宽。
+        # 详情页**不自动起流**（2026-12-02 用户要求取消）：只走远程中继时，
+        # 打开页面就拨号等于每次进页面都白等 6–10 秒，还会占住一个观看位。
+        # 现在画面停在"点击播放"，用户点了才取流。
         # adopt 那一路（从卡片墙搬过来的在播画面）由 adopt_playing_camera 接管，
-        # 这里跳过，别重复 open 把正在播的会话改道。
-        QTimer.singleShot(0, self._auto_start_camera)
+        # 那是用户已经点过的，不算自动播。
 
     def _cam_begin(self, label: str) -> int:
         """【取流计时】开一条记录，顺带把摄像头地址和通道交给「环境」行。"""
@@ -644,7 +645,7 @@ class DetailDialog(QDialog):
             notice(
                 self,
                 "录像回放要等取流服务起来",
-                "取流服务还没启动，等画面出来再点一次「录像回放」。",
+                "取流服务还没启动，先点一次「播放」再看录像。",
                 self._p,
             )
             return
@@ -664,10 +665,17 @@ class DetailDialog(QDialog):
         # 这也是读索引的前提——设备同一时刻只认一条 MISS 会话，直播正推着的时候
         # 索引请求会石沉大海（2026-12-02 实测 20 秒零响应）。必须在建窗口**之前**
         # 做完：窗口一构造就开始读索引了。
+        #
+        # **只停画面、不 release**（2026-12-02 晚改）：`release()` 会连 relay 一起
+        # 关（`CameraService.release`），而窗口一开就要用 relay 读索引——于是变成
+        # "刚拆掉马上重建"，白付 2–4 秒握手，还经常撞上设备还没断干净的那个空隙。
+        # 停掉播放器之后 go2rtc 的消费者就没了，设备那条 MISS 会话自己会散；
+        # relay 留着，读索引与起第一段都能直接用。
+        self._cam_resume_after_playback = bool(self._cam_live)
         if self._camera is not None:
             try:
-                if not playbacks().release(self._camera, "打开录像回放"):
-                    self._camera.stop()
+                self._camera.stop()
+                playbacks().forget(self._camera)
             except Exception:  # noqa: BLE001 - 让出观看位失败不该拦住回放
                 pass
         win = PlaybackWindow(
@@ -684,32 +692,19 @@ class DetailDialog(QDialog):
         win.activateWindow()
 
     def _on_playback_closed(self) -> None:
-        """回放窗口关了：源已经在窗口里换回直播，这里把实时画面接回来。"""
+        """回放窗口关了：源已经在窗口里换回直播，这里把实时画面接回来。
+
+        只有**打开回放前正在看实时画面**的才自动接回来。2026-12-02 用户要求取消
+        自动播放之后，单纯点开详情页不会起流，回放关掉也不该替他占一个观看位。
+        """
         self._playback_win = None
+        resume = self._cam_resume_after_playback
+        self._cam_resume_after_playback = False
+        if not resume:
+            return
         if not self.isVisible():
             return  # 详情页已经关了（退出时统一收窗口会走到这里）
-        # 直接 `_start_camera` 而不是 `_auto_start_camera`：后者有"只自动起一次"的
-        # 闸门（`_cam_auto_started`），而且地址这时已经就绪，不需要重新取址。
         QTimer.singleShot(0, self._start_camera)
-
-    def _auto_start_camera(self) -> None:
-        """打开详情页就自动起流：后台建会话 + 接画面，不用用户点播放。
-
-        这是从"点播放才取流"改成"进页面就起流"的产品决定变更（对齐另一种桌面端）。
-        会话级起流才是真省时间——go2rtc 的 producer 惰性，没人连 RTSP 就不拨号，
-        所以只起进程的旧预热省不掉那约 3 秒的 dial + 协商 + 等 IDR。
-
-        代价：打开页面就占一个观看位 + 走上行带宽。失败按正常播放失败路径处理，
-        不静默吞掉；从卡片墙搬过来的在播画面不重复起流。
-        """
-        if self._cam_auto_started:
-            return
-        if self._camera is None or self._cam_adopted:
-            return
-        if self._cam_url or self._cam_job is not None or self._cam_wants_play:
-            return
-        self._cam_auto_started = True
-        self._start_camera()
 
     def _lane_text(self) -> str:
         """【取流计时】日志里的通道名。2026-12-02 起只有远程中继一条路。"""

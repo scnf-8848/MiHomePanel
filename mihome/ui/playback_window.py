@@ -135,6 +135,11 @@ class PlaybackWindow(QWidget):
         self._seek_check = QTimer(self)
         self._seek_check.setSingleShot(True)
         self._seek_check.timeout.connect(self._verify_seek)
+        #: 首帧看门狗：点了一段之后到点还没画面，就明说"没出来"并给出重试，
+        #: 而不是让加载圈一直转（go2rtc 拨号失败时 RTSP 不会报错）
+        self._frame_watch = QTimer(self)
+        self._frame_watch.setSingleShot(True)
+        self._frame_watch.timeout.connect(self._on_frame_timeout)
         _OPEN.append(weakref.ref(self))
         self._loaded.connect(self._on_loaded)
         self._note.connect(self._on_note)
@@ -219,7 +224,7 @@ class PlaybackWindow(QWidget):
             "padding:2px 10px;font-size:12px;}"
             f"QPushButton:hover{{background:{palette.accent_soft};}}"
         )
-        self._retry.clicked.connect(self.reload)
+        self._retry.clicked.connect(self._on_retry)
         self._retry.hide()
         head.addWidget(self._retry, 0)
         right.addLayout(head)
@@ -231,6 +236,7 @@ class PlaybackWindow(QWidget):
         self._view.setMinimumSize(540, 300)
         self._view.finished.connect(self._on_finished)
         self._view.progress.connect(self._on_progress)
+        self._view.state_changed.connect(self._on_view_state)
         right.addWidget(self._view, 1)
         right.addWidget(self._make_progress_row(), 0)
         body.addLayout(right, 1)
@@ -379,7 +385,8 @@ class PlaybackWindow(QWidget):
                 if self._closing or token != self._load_token:
                     return
                 try:
-                    service.release(self._did)  # 放掉可能半死的 relay 与流
+                    # 要的是**新**隧道：release() 只挂闲置 TTL，半死的会话会被复用
+                    service.reset_relay(self._did)
                 except Exception:  # noqa: BLE001 - 清理失败不该拦住重试
                     pass
             tries += 1
@@ -499,18 +506,72 @@ class PlaybackWindow(QWidget):
             return
         self._current = seg
         self._reset_progress()
+        self._retry.hide()
         self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒")
-        # 已经在播：让它原地换段，不重连、不黑屏。热跳不换 RTSP 会话，播放器的
-        # position 继续往前走，所以要把当前位置记成本段的基线。
-        if self._view.state in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED):
+        # 已经在放回放（不管是 PLAYING 还是卡在 LOADING / 出错）：让 producer 原地
+        # 换段，别 DELETE+PUT 重起一条。重起等于新开一条 MISS 会话，而设备同一时刻
+        # 只认一条 —— 新的一条就一直在初连上等到超时，真机上表现成"一直在加载"。
+        service = camera_service()
+        if (
+            self._view.state in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED)
+            or service.is_playback(self._did)
+        ):
             base = self._view.position()
-            if camera_service().jump_playback(self._did, seg.start, seg.duration):
+            if service.jump_playback(self._did, seg.start, seg.duration):
                 self._seg_base = base
+                self._arm_watch(15000)
                 return
         self._token += 1
         token = self._token
         self._status.setText(f"{_hhmmss(seg.start)} 正在打开…")
+        # 取流这一段（relay 握手 + 拨号）本身就要几秒，给宽一点再看门狗
+        self._arm_watch(30000)
         threading.Thread(target=self._open_worker, args=(token, seg), daemon=True).start()
+
+    # -- 首帧看门狗 ------------------------------------------------------
+    def _arm_watch(self, timeout_ms: int) -> None:
+        self._frame_watch.start(timeout_ms)
+
+    def _on_frame_timeout(self) -> None:
+        """到点还没出画面就说清楚，别让那圈加载转一辈子。
+
+        以前这里什么都不做：go2rtc 的 producer 拨号失败时 RTSP 也不会报错，播放器
+        就永远停在"正在重新连接"，用户看到的是一圈永动的转圈（2026-12-02 真机）。
+        """
+        if self._closing or self._current is None:
+            return
+        if self._view.state == CameraView.PLAYING:
+            return
+        reason = (self._view.toolTip() or "").strip()
+        text = "画面没出来，点右侧重试"
+        if reason:
+            text += f"（{reason}）"
+        self._status.setText(text)
+        self._retry.show()
+
+    def _on_view_state(self, state: str) -> None:
+        """播放器状态跟着走：状态行不能停在"正在打开…"（真机上会一直挂着）。"""
+        if self._closing or self._current is None:
+            return
+        if state in (CameraView.PLAYING, CameraView.PAUSED):
+            self._frame_watch.stop()
+            self._retry.hide()
+            seg = self._current
+            self._status.setText(
+                f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒"
+            )
+        elif state == CameraView.ERROR:
+            self._frame_watch.stop()
+            self._status.setText("画面没出来，点右侧重试")
+            self._retry.show()
+
+    def _on_retry(self) -> None:
+        """重试按钮：列表没读出来就重读，某一段没播出来就重播那一段。"""
+        seg = self._current
+        if seg is not None and self._records:
+            self._play(seg)
+        else:
+            self.reload()
 
     def _reset_progress(self) -> None:
         """换段时把进度条归零（新会话从 0 开始，热跳的基线在 `_play` 里再补）。"""
@@ -543,14 +604,19 @@ class PlaybackWindow(QWidget):
         if self._closing or token != self._token:
             return
         if error:
+            self._frame_watch.stop()
             self._status.setText(f"打开失败：{error}")
+            self._retry.show()
             return
         self._view.play(url)
+        # 地址到手之后剩下的就是拨号 + 等 GOP：这一段照样会给超时，重新起表
+        self._arm_watch(15000)
 
     def _on_finished(self) -> None:
         """段尾（设备按 autoswitchtolive=0 停推）——不自动播下一段。"""
         if self._closing:
             return
+        self._frame_watch.stop()
         seg = self._current
         if seg is not None:
             self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · 已播完")
@@ -569,6 +635,7 @@ class PlaybackWindow(QWidget):
         self._closing = True
         self._token += 1
         self._load_token += 1
+        self._frame_watch.stop()
         try:
             self._view.stop()
             self._view.release_player()

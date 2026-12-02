@@ -158,16 +158,43 @@ def main() -> int:
         print("没有 go2rtc 二进制，跳过（这段逻辑不依赖它，但 _open 会直接报错）")
         return 0
 
-    print("\n1) 关中继：DELETE 这条流，进程不重启")
+    print("\n1) release：DELETE 这条流，relay 转入闲置（不立刻关），进程不重启")
     runtime = FakeRuntime([remote_source()])
     svc = make_service(runtime)
     session = FakeSession()
     svc._relays[NODE.did] = session
     svc.release(NODE.did)
-    check("中继会话真的关了", session.closed)
     check("这条流被删了", runtime.drops == [NODE.did], str(runtime.drops))
     check("进程里不再有它", not runtime.has_stream(NODE.did))
+    check("relay 还在（留 TTL 复用）", NODE.did in svc._relays and not session.closed)
+    check("挂了关闭定时器", NODE.did in svc._idle_relays)
     check("一次都没重启", runtime.restarts == 0, f"restarts={runtime.restarts}")
+
+    print("\n1b) 闲置到期才真关；期间重开就撤掉定时器复用同一条")
+    svc._cancel_idle_relay(NODE.did)  # 别让真定时器 120 秒后在后台捣乱
+    svc._relays[NODE.did] = session
+    svc._idle_relay(NODE.did)
+    svc._expire_relay(NODE.did)
+    check("到点就关了", session.closed)
+    check("关完从表里删掉", NODE.did not in svc._relays)
+
+    reused = FakeSession()
+    svc._relays[NODE.did] = reused
+    svc._idle_relay(NODE.did)
+    again = svc._ensure_relay(CLIENT, NODE.did)
+    check("重开复用同一条", again is reused)
+    check("定时器被撤掉", NODE.did not in svc._idle_relays)
+    check("刚才那条没被关", not reused.closed)
+
+    print("\n1c) reset_relay：不等 TTL，立刻关掉换新的（重试读索引要用）")
+    runtime_r = FakeRuntime([remote_source()])
+    svc_r = make_service(runtime_r)
+    target = FakeSession()
+    svc_r._relays[NODE.did] = target
+    svc_r.reset_relay(NODE.did)
+    check("立刻关了", target.closed)
+    check("流也删了", runtime_r.drops == [NODE.did], str(runtime_r.drops))
+    check("不留闲置定时器", NODE.did not in svc_r._idle_relays)
 
     print("\n2) 还有别的画面在看：照样只删自己那条，不重启")
     runtime2 = FakeRuntime([remote_source(), remote_source(NODE2.did, NODE2.name)])

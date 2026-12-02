@@ -480,9 +480,14 @@ Go 1.27.3、两个补丁各自作用、构建日期、实测首帧区间、安�
 
 **做法**（`core/camera.py`，全部是单流级 `/api/streams` 增删，**不重启进程**）：
 
-1. `release(did)`：关中继之后 `runtime.drop_source(did)` = `DELETE /api/streams?src=cam_<did>`
+1. `release(did)`：`runtime.drop_source(did)` = `DELETE /api/streams?src=cam_<did>`
    （实测 27 ms），生产者跟着停，不会再留着连死端口。放在服务锁里**同步**做——后台删会和
    "用户马上又点开"撞车：PUT 刚把新流建好，迟到的 DELETE 又把它删了。
+   **2026-12-02 晚改：流照删，relay 不再立刻关**——转成"闲置"挂一个
+   `RELAY_IDLE_SECONDS = 120` 秒的定时器（`_idle_relay` / `_expire_relay`），期间重开
+   直接复用那条隧道（`_ensure_relay` 复用时会撤掉定时器）。理由：只走远程之后每条 relay
+   都要现做云端授权 + 2–4 秒握手，"关掉页面又点开"是最常见的动作，留着能省 3–6 秒。
+   代价是这两分钟里仍占设备一个观看位（上限 3 路）。
 2. `_open()`：判据从只看 `_same_source` 变成 `_same_source(...) and has_stream(did)`；
    源变了或流被删过 → `runtime.set_source(src)`（先 `DELETE` 再 `PUT`，3–5 ms）。
 3. ~~`prepare()`：进程在跑时逐条热加缺的那几条，不重启~~。**2026-12-02 已无调用者**：
@@ -704,15 +709,39 @@ Qt 自带的 branch 指示器（那个小三角）会被**item 背景盖住**—
   （`msgLanSearch` → `msgPunchPkt` → `msgP2PRdy`，Go 侧 deadline 5 秒）一个字没回。
 
 两者都是**换个会话再来一次就好**。所以 `PlaybackWindow._load_worker` 自己重试：
-最多 3 次，间隔 1 s / 2 s，**每次重试前先 `CameraService.release(did)`**——上一轮的
-relay 可能只是半死（握手成功、上游已断），在它上面重试只会再超时一次。重试时状态行
-写"没连上，正在重试（2/3）…"，全部失败才露出「重试」按钮并写"已自动重试 N 次"。
+最多 3 次，间隔 1 s / 2 s，**每次重试前先 `CameraService.reset_relay(did)`**——上一轮的
+relay 可能只是半死（握手成功、上游已断），在它上面重试只会再超时一次。注意是
+`reset_relay` 不是 `release`：后者现在只挂一个 120 秒闲置 TTL，会话会被原样复用。
+重试时状态行写"没连上，正在重试（2/3）…"，全部失败才露出「重试」按钮并写"已自动重试 N 次"。
 
 哪些失败值得重试由 `CameraError.kind` 决定（`camera.retryable()`）：`offline` /
 `no_binary` / `auth` / `not_camera` / `unknown_device` / `cancelled` 一次就停，
 重试只是让用户多等十几秒。同时 `records()` 把 Go 那句原话翻译成
 "设备没有响应（可能刚断开上一路画面）"并标 `device_timeout`——原来的
 `read udp [::]:65126: i/o timeout` 既看不出原因也给不出下一步。
+
+`CameraService.records()` 现在**每次都 `detach()`**（DELETE + PUT 那条直播源，27 ms、
+没有消费者就不拨号），不再只按"有没有消费者"判断：刚停掉画面、producer 还挂着的那几秒
+消费者是 0，但设备那边的 MISS 会话还在，索引请求照样石沉大海。
+
+**回放一直在加载：别再拆 relay，也别重起第二条 MISS 会话（2026-12-02 晚真机）**。
+用户报"点了一段，一直转圈播不出来"，界面停在「正在打开…」+「正在重新连接…」。三处
+一起改的，缺一条都会复现：
+
+1. **打开回放窗口不再 `playbacks().release()`**：那会连 relay 一起关，而窗口一开就要
+   用 relay 读索引——等于"刚拆掉马上重建"，白付 2–4 秒，还常撞上设备没断干净的空隙。
+   现在只 `self._camera.stop()` + `playbacks().forget()`：播放器停了，go2rtc 的消费者
+   没了，设备那条 MISS 会话自己散；relay 留着给索引和第一段用。
+2. **换段优先热跳，不看播放器状态**：原来只在 `PLAYING/LOADING/PAUSED` 时走
+   `jump_playback`，其余情况走 `open()`，而 `open()` 是 `set_source` = DELETE + PUT =
+   **新开一条 MISS 会话**。设备同一时刻只认一条，新那条就一直卡在初连上直到超时。
+   现在条件加上 `CameraService.is_playback(did)`：只要这一路已经是回放源就先热跳，
+   热跳失败（producer 真的没了）才落到 `open()`。
+3. **首帧看门狗 + 状态行跟着播放器走**：`go2rtc` 拨号失败时 RTSP 不会报错，播放器
+   就一直停在 LOADING，界面是一圈永动的转圈。`_frame_watch`（取址 30 秒 / 起播 15 秒）
+   到点没出画面就写"画面没出来，点右侧重试"并露出「重试」；`state_changed` 接进
+   `_on_view_state`，出画面后状态行回到"18:01:44 – 18:02:44 · 60 秒"，不再永久停在
+   "正在打开…"。`_on_retry` 有当前段就重播这一段（不重读整张索引）。
 
 **读索引前还要把流铺回去（2026-12-02 第二次真机，`unknown stream`）**：上面第 1 步的
 `playbacks().release()` 走远程时会连 relay 一起关，`CameraService.release()` 顺手把
@@ -732,9 +761,11 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
 起段那边同一条通道（只有远程中继），`open(..., playback=...)` 不再需要通道参数。
 
 **验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 超时话术 /
-热跳降级 / 三态探测 / 读索引前让出直播 / 铺源四种情形）、`scripts/verify_playback_window.py`
-（三级懒加载 / 点行展开与箭头 / 点段走 open / 在播走热跳 / 失败自动重试 / 离线不重试 /
-关窗换回直播 / 进度与拖动的基线和降级）。
+读索引必让出 / 热跳降级 / 三态探测 / 铺源四种情形）、`scripts/verify_playback_window.py`
+（三级懒加载 / 点行展开与箭头 / 点段走 open / 在播与"已是回放源"都走热跳 / 首帧看门狗 /
+重试重播这一段 / 失败自动重试 / 离线不重试 / 进度与拖动的基线和降级）、
+`scripts/verify_camera_release.py`（流立刻删、relay 闲置到期才关、期间重开复用）、
+`scripts/verify_camera_autoplay.py`（详情页不自动起流）。
 真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
 
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
@@ -834,13 +865,15 @@ relay 可能只是半死（握手成功、上游已断），在它上面重试�
   （理由见 TODO「摄像头二期」）。SD 卡回放 2026-11-08 取消，**2026-11-27 用户重新提出
   评估、未开工前仍按不做处理**；技术前提已变（可同会话做），见
   [mijia-desktop-video.md](../reference/mijia-desktop-video.md) §6.2 与 `TODO.md` B 段
-- **详情页打开即自动起流**（2026-11-27 产品决定变更，对齐另一种桌面端）：
-  `DetailDialog._auto_start_camera()` 在构造末尾 `QTimer.singleShot(0, ...)` 触发，
-  走正常 `_start_camera()` 建会话 + 接画面，**不用点播放**。代价是打开页面就占一个
-  观看位 + 走上行带宽。从卡片墙搬过来的在播画面（`_cam_adopted`）跳过，不重复 open
-  把在播会话改道。原来的 `prefs.camera_preheat` 主窗口预热开关与设置页「取流方式」
-  下拉同轮**删除**（前者是进程级预热、拨号那 3 秒省不掉，实测开了仍慢）；取流通道
-  固定**只走远程中继**（2026-12-02 用户定，局域网直连整条删掉，`camera_network`
+- **详情页不自动起流**（2026-11-27 改成自动、**2026-12-02 用户要求取消**）：
+  只走远程中继之后，"进页面就拨号"等于每次进页面都白等 6–10 秒、还白占一个观看位，
+  所以回到"点播放才连"。`DetailDialog._auto_start_camera()` 与 `_cam_auto_started`
+  一起删掉，构造里不再挂 `QTimer.singleShot(0, ...)`；画面停在播放键上等用户点。
+  从卡片墙搬过来的在播画面（`_cam_adopted`）仍由 `adopt_playing_camera` 接管——那是
+  用户已经点过播放的，不算自动播。
+  历史沿革：`prefs.camera_preheat` 主窗口预热开关与设置页「取流方式」下拉
+  2026-11-27 **删除**（前者是进程级预热、拨号那 3 秒省不掉）；取流通道固定
+  **只走远程中继**（2026-12-02 用户定，局域网直连整条删掉，`camera_network`
   偏好键连同三档一起没了）。见 `docs/dev/ui.md`「设置页」、
   `docs/reference/mijia-desktop-video.md` §6.1.1 与 `scripts/verify_camera_autoplay.py`
 - 本程序对一台摄像头只开**一条** P2P 会话（多路观看复用 go2rtc 的 producer）；设备侧

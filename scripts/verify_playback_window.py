@@ -61,6 +61,8 @@ class FakeService:
         #: 前 N 次 records() 抛"设备没响应"（模拟远程握手的偶发超时）
         self.fail_first = fail_first
         self._records_failed = 0
+        #: 这一路当前是不是回放源（`is_playback` 的假实现）
+        self.playback_source = False
         base = 1796212649
         self._records = [
             RecordSegment(base, 60, True),
@@ -77,6 +79,10 @@ class FakeService:
     def prepare_index(self, client, node):
         self.calls.append(("prepare_index",))
 
+    def is_playback(self, did):
+        #: 由测试按需设置：这一路现在是不是回放源
+        return self.playback_source
+
     def lane(self, did):
         self.calls.append(("lane", did))
         return False
@@ -90,6 +96,9 @@ class FakeService:
 
     def release(self, did=""):
         self.calls.append(("release", did))
+
+    def reset_relay(self, did=""):
+        self.calls.append(("reset_relay", did))
 
     def open(self, client, node, *, playback=None, guard=None):
         self.calls.append(("open", playback))
@@ -190,6 +199,46 @@ def main() -> int:
                     str(service.calls),
                 )
 
+            # 播放器还没到 PLAYING（卡在 LOADING / 报过错）但 producer 已经是回放源：
+            # 仍然要先热跳。走 open() 就是 DELETE+PUT 重起一条 MISS 会话，而设备
+            # 只认一条，新那条会一直卡在初连——真机上就是"回放一直在加载"。
+            service.playback_source = True
+            win._view._state = pw.CameraView.LOADING
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            opens = len([c for c in service.calls if c[0] == "open"])
+            third = (seg_items[2].data(0, pw.SEG_ROLE) or {}).get("value") or win._current
+            win._play(third)
+            pump(app, 0.2)
+            check("加载中也优先热跳",
+                  len([c for c in service.calls if c[0] == "jump"]) == jumps + 1,
+                  str(service.calls))
+            check("加载中不走 open", len([c for c in service.calls if c[0] == "open"]) == opens,
+                  str(service.calls))
+            service.playback_source = False
+
+            # 看门狗：到点还没画面就明说 + 露出重试（否则加载圈转一辈子）
+            win._current = RecordSegment(1796212649, 60)
+            win._view._state = pw.CameraView.LOADING
+            win._retry.hide()
+            win._on_frame_timeout()
+            check("没画面要说清楚", "没出来" in win._status.text(), win._status.text())
+            check("没画面露出重试", not win._retry.isHidden())
+            win._view._state = pw.CameraView.PLAYING
+            win._on_view_state(pw.CameraView.PLAYING)
+            check("出画面后收起重试", win._retry.isHidden())
+            check("状态行回到片段时间", "–" in win._status.text(), win._status.text())
+            win._view._state = pw.CameraView.ERROR
+            win._on_view_state(pw.CameraView.ERROR)
+            check("报错也露重试", not win._retry.isHidden())
+
+            # 重试按钮：有当前段就重播这一段，不重读整张索引
+            before = len([c for c in service.calls if c[0] == "records"])
+            win._on_retry()
+            pump(app, 0.5)
+            check("重试重播这一段",
+                  len([c for c in service.calls if c[0] == "records"]) == before,
+                  str(service.calls))
+
         # 进度条：总长取索引里的时长（RTSP 的 duration() 是 -1），当前进度要减掉
         # 热跳留的基线——热跳不重连，播放器 position 是整条会话的累计值。
         win._current = RecordSegment(1796212649, 60)
@@ -232,7 +281,8 @@ def main() -> int:
         check("关窗换回直播", any(c[0] == "set_live" for c in service.calls), str(service.calls))
 
         # 偶发超时要自动重试：第一次 records() 抛 device_timeout，第二次成功。
-        # 重试前必须先 release 掉半死的 relay（在坏会话上再试一次只会再超时）。
+        # 重试前必须换一条新 relay（reset_relay：release 只挂闲置 TTL，会把半死的
+        # 会话留下来复用，在上面再试一次只会再超时）。
         flaky = FakeService(fail_first=1)
         pw.camera_service = lambda: flaky  # type: ignore[assignment]
         win2 = pw.PlaybackWindow(FakeClient(), FakeNode(),
@@ -241,7 +291,8 @@ def main() -> int:
         pump(app, 3.0)
         tries = [c for c in flaky.calls if c[0] == "records"]
         check("失败后自动重试", len(tries) == 2, str(flaky.calls))
-        check("重试前放掉旧 relay", any(c[0] == "release" for c in flaky.calls), str(flaky.calls))
+        check("重试前换新 relay", any(c[0] == "reset_relay" for c in flaky.calls),
+              str(flaky.calls))
         check("重试成功后列表照常出来", win2._tree.topLevelItemCount() == 2,
               str(win2._tree.topLevelItemCount()))
         check("重试成功后不显示失败", win2._retry.isHidden())
@@ -257,7 +308,7 @@ def main() -> int:
         win3 = pw.PlaybackWindow(FakeClient(), FakeNode(),
                                  theme.palette_for("light", "light"), accent="#3D7EFF")
         pump(app, 1.5)
-        check("离线不重试", not [c for c in offline.calls if c[0] == "release"],
+        check("离线不重试", not [c for c in offline.calls if c[0] == "reset_relay"],
               str(offline.calls))
         check("离线给结论", "设备离线" in win3._status.text(), win3._status.text())
         win3.close()
