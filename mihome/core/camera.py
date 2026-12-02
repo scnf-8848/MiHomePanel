@@ -505,15 +505,58 @@ class Go2rtcRuntime:
             return int(resp.status)
 
     def _call(self, method: str, path: str, **params: str) -> dict[str, Any]:
-        """打一次任意 API，返回解析后的 JSON。读索引要几秒，超时给宽一点。"""
+        """打一次任意 API，返回解析后的 JSON。
+
+        超时给 **45 秒**，比 Go 侧 ``Client.Records`` 自己那个 20 秒上限长：设备
+        不回包时，先由 Go 报 ``miss: records timeout``，我们拿到的是"设备没响应"，
+        而不是 urllib 的 ``timed out``——这两句话给用户的下一步动作完全不同。
+        （2026-12-02 真机踩到：两边都是 20 秒，谁先到看运气，界面上只剩一句
+        ``读录像索引失败：timed out``。）
+        """
         query = urllib.parse.urlencode(params)
         url = f"http://127.0.0.1:{self.api_port}/{path.lstrip('/')}"
         if query:
             url += "?" + query
         req = urllib.request.Request(url, method=method)
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=45) as resp:
             raw = resp.read()
         return json.loads(raw or b"{}")
+
+    def consumers_of(self, did: str) -> int:
+        """**这一路**现在有几个消费者（播放器）。
+
+        问不出来就按 0 算——探测失败不该改变主流程的行为，大不了还是走原来那条
+        路（直接读索引）。
+        """
+        name = self.stream_name(did)
+        try:
+            body = self._call("GET", "api/streams", src=name)
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+            return 0
+        stream = body.get(name) or {}
+        items = stream.get("consumers") if isinstance(stream, dict) else None
+        return len(items) if isinstance(items, list) else 0
+
+    def detach(self, did: str) -> bool:
+        """掐掉这一路的生产者、把源留在原地（读索引前要做的一步）。
+
+        设备同一时刻只认**一条** MISS 会话：直播正推的时候另开一条去读索引，
+        设备干脆不回包（实测 20 秒零响应）。探针当时是 0.75 秒读完的，差别就是
+        "设备上有没有一条正在推流的会话"。
+
+        做法是 DELETE 再 PUT 同一条**直播**源：消费者被打断（看回放本来就要断
+        直播，用户已经接受），但没有消费者的流不会拨号（2026-11-19 实测：预置源
+        ``consumers: null``、日志零 dial），于是索引请求和探针时一样快。
+        """
+        src = self._sources.get(did)
+        if src is None:
+            return False
+        self.drop_source(did)
+        try:
+            self.set_source(src)
+        except CameraError:
+            return False
+        return True
 
     def records(self, did: str) -> list[RecordSegment]:
         """读一次这台设备的存储卡录像索引（正序）。
@@ -1311,6 +1354,11 @@ class CameraService:
         if not did:
             raise CameraError("缺少设备 did", "unknown_device")
         with self._lock:
+            # 有人正在看这一路（详情页的实时画面）：先把生产者掐掉再读。
+            # 不掐的话设备要同时服务两条 MISS 会话，索引请求会石沉大海——2026-12-02
+            # 真机就是卡在这儿，界面上只剩一句"读取失败：timed out"。
+            if rt.has_stream(did) and rt.consumers_of(did):
+                rt.detach(did)
             return rt.records(did)
 
     def jump_playback(self, did: str, start: int, duration: int) -> bool:

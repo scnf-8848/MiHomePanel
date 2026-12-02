@@ -361,6 +361,8 @@ class CameraView(QWidget):
     #: 播放源自己结束了（回放播到段尾，设备按 `autoswitchtolive=0` 停推）。
     #: 直播不会走到这里——设备断流是错误/超时，不是 EndOfMedia。
     finished = Signal()
+    #: （当前位置 ms，总时长 ms）。直播的时长是 -1，回放窗口据此决定进度条显不显示
+    progress = Signal(int, int)
 
     #: 两张缩略图之间至少隔多久（秒）。2 秒足够看出是哪路画面，成本可忽略
     SNAPSHOT_INTERVAL = 2.0
@@ -510,6 +512,8 @@ class CameraView(QWidget):
         self._player.playbackStateChanged.connect(self._on_playback_state)
         self._player.bufferProgressChanged.connect(self._on_buffer_progress)
         self._player.positionChanged.connect(self._on_position)
+        self._player.positionChanged.connect(self._emit_progress)
+        self._player.durationChanged.connect(self._emit_progress)
         self._player.metaDataChanged.connect(self._on_metadata)
         return self._player
 
@@ -867,6 +871,8 @@ class CameraView(QWidget):
             (player.playbackStateChanged, self._on_playback_state),
             (player.bufferProgressChanged, self._on_buffer_progress),
             (player.positionChanged, self._on_position),
+            (player.positionChanged, self._emit_progress),
+            (player.durationChanged, self._emit_progress),
             (player.metaDataChanged, self._on_metadata),
         )
 
@@ -1286,6 +1292,39 @@ class CameraView(QWidget):
         self._pos_logged = True
         timing.mark("播放位置开始前进", f"{ms} ms")
 
+    # -- 进度（回放窗口用；直播时长为 -1，窗口据此不画进度条）--------------
+    def _emit_progress(self, _value: int = 0) -> None:
+        self.progress.emit(self.position(), self.duration())
+
+    def position(self) -> int:
+        """当前播放位置（毫秒）；没播放器时 0。"""
+        try:
+            return int(self._player.position()) if self._player is not None else 0
+        except RuntimeError:
+            return 0
+
+    def duration(self) -> int:
+        """总时长（毫秒）；直播/未知是 -1。"""
+        try:
+            return int(self._player.duration()) if self._player is not None else -1
+        except RuntimeError:
+            return -1
+
+    def seek(self, ms: int) -> None:
+        """拖动进度条：交给后端 seek。
+
+        RTSP 源不保证可 seek（回放这段是设备**现推**的流，不是随机读取的文件），
+        所以调用方要自己判断有没有生效——回放窗口在松手后 1 秒核对位置，没跳过去
+        就把进度条改成只读并说明原因，而不是留一根拖了没反应的条。
+        """
+        player = self._player
+        if player is None:
+            return
+        try:
+            player.setPosition(max(0, int(ms)))
+        except RuntimeError:
+            pass
+
     def _on_metadata(self) -> None:
         """【取流计时】元数据就绪通常早于 LoadedMedia，用它定位 DESCRIBE 完成。"""
         if self._meta_logged:
@@ -1442,8 +1481,10 @@ class CameraView(QWidget):
         """画面区中央的几行字。``lifted`` = 中央有播放键，文字要让开别压上去。"""
         mid = rect.y() + rect.height() // 2
         if self._state == CameraView.IDLE:
-            # 空态只有播放键 + 键下一句提示，不在画面上方写大字
-            tip = "点击播放查看实时画面"
+            # 空态只有播放键 + 键下一句提示，不在画面上方写大字。
+            # 文案统一成"点击播放"：同一个控件既做直播也做回放（回放窗口里写
+            # "查看实时画面"是错的），一句通用的说法才不会出现文不对题。
+            tip = "点击播放"
             font = QFont(self.font())
             font.setPixelSize(12)
             box_w = QFontMetrics(font).horizontalAdvance(tip) + 26

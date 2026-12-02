@@ -20,11 +20,12 @@ import weakref
 from datetime import date, datetime
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -35,6 +36,7 @@ from ..core.camera import CameraError, RecordSegment, shared as camera_service
 from . import theme
 from .camera_view import CameraView
 from .chrome import TitleBar, WindowFrame
+from .wheel_guard import SafeSlider
 
 #: 节点 payload 的类型标记
 SEG_ROLE = int(Qt.ItemDataRole.UserRole)
@@ -86,6 +88,15 @@ class PlaybackWindow(QWidget):
         self._load_token = 0
         self._token = 0
         self._closing = False
+        #: 这一段到底能不能拖动（设备现推的流不一定支持，见 `_verify_seek`）
+        self._seek_ok = True
+        self._seek_target: int | None = None
+        #: 本段在**播放器时间轴**上的起点。热跳不重连，播放器的 position 是从整条
+        #: 会话开始算的，所以要减掉这个基线才是"本段播到第几秒"。
+        self._seg_base = 0
+        self._seek_check = QTimer(self)
+        self._seek_check.setSingleShot(True)
+        self._seek_check.timeout.connect(self._verify_seek)
         _OPEN.append(weakref.ref(self))
         self._loaded.connect(self._on_loaded)
         self._opened.connect(self._on_opened)
@@ -145,9 +156,24 @@ class PlaybackWindow(QWidget):
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(8)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
         self._status = QLabel("正在读取录像列表…", self)
         self._status.setStyleSheet(f"color:{palette.text_soft};font-size:12px;")
-        right.addWidget(self._status)
+        head.addWidget(self._status, 1)
+        self._retry = QPushButton("重试", self)
+        self._retry.setCursor(Qt.PointingHandCursor)
+        self._retry.setStyleSheet(
+            f"QPushButton{{background:{palette.card_hover};color:{palette.text};"
+            f"border:1px solid {palette.border};border-radius:6px;"
+            "padding:2px 10px;font-size:12px;}"
+            f"QPushButton:hover{{background:{palette.accent_soft};}}"
+        )
+        self._retry.clicked.connect(self.reload)
+        self._retry.hide()
+        head.addWidget(self._retry, 0)
+        right.addLayout(head)
         self._view = CameraView(palette, accent or palette.accent, self)
         # 详情页里这个控件是固定 220 高的（一屏要塞很多行）；独立窗口要它撑满，
         # 不然画面只占下半截、上面留一大片空白。
@@ -155,11 +181,114 @@ class PlaybackWindow(QWidget):
         self._view.set_contain_fit(True)
         self._view.setMinimumSize(540, 300)
         self._view.finished.connect(self._on_finished)
+        self._view.progress.connect(self._on_progress)
         right.addWidget(self._view, 1)
+        right.addWidget(self._make_progress_row(), 0)
         body.addLayout(right, 1)
 
         box.addLayout(body, 1)
         self.reload()
+
+    # -- 进度 ------------------------------------------------------------
+    def _make_progress_row(self) -> QWidget:
+        """画面下方一行：进度条 + 「00:12 / 01:00」。
+
+        只给回放用。直播那条时长为 -1（没有终点），这一行就整块藏着——不画一根
+        永远满格的假进度条。
+        """
+        host = QWidget(self)
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        p = self._p
+        self._prog = SafeSlider(Qt.Horizontal, host)
+        self._prog.setRange(0, 1000)
+        self._prog.setValue(0)
+        self._prog.setEnabled(False)
+        self._prog.setCursor(Qt.PointingHandCursor)
+        self._prog.setFixedHeight(18)
+        self._prog.setStyleSheet(
+            "QSlider::groove:horizontal{height:4px;border-radius:2px;"
+            f"background:{p.border};}}"
+            "QSlider::sub-page:horizontal{border-radius:2px;"
+            f"background:{p.accent};}}"
+            "QSlider::handle:horizontal{width:12px;height:12px;margin:-4px 0;"
+            f"border-radius:6px;background:{p.accent};}}"
+            "QSlider::handle:horizontal:disabled{"
+            f"background:{p.text_soft};}}"
+        )
+        self._prog.sliderReleased.connect(self._on_seek_released)
+        row.addWidget(self._prog, 1)
+        self._time = QLabel("--:--", host)
+        self._time.setStyleSheet(f"color:{p.text_soft};font-size:12px;")
+        self._time.setMinimumWidth(92)
+        self._time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(self._time, 0)
+        self._prog_row = host
+        host.hide()
+        return host
+
+    @staticmethod
+    def _clock(ms: int) -> str:
+        seconds = max(0, int(ms) // 1000)
+        return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+    def _seg_total(self) -> int:
+        """本段总长（毫秒）。用索引里的时长，不用播放器的 duration()——RTSP 直播
+        流的 duration 是 -1，拿它画进度条只会永远不显示。"""
+        seg = self._current
+        return int(seg.duration * 1000) if seg is not None else 0
+
+    def _elapsed(self) -> int:
+        """本段已经播到第几毫秒（热跳后减去基线，钳在 0..总长）。"""
+        total = self._seg_total()
+        if total <= 0:
+            return 0
+        return max(0, min(total, self._view.position() - self._seg_base))
+
+    def _on_progress(self, _pos: int, _dur: int) -> None:
+        if self._closing:
+            return
+        total = self._seg_total()
+        if total <= 0:
+            self._prog_row.hide()
+            return
+        if not self._prog_row.isVisible():
+            self._prog_row.show()
+        self._prog.setMaximum(total)
+        self._prog.setEnabled(self._seek_ok)
+        if self._prog.isSliderDown():
+            # 用户正按着：别把他的手指位置抢回去，只更新时间
+            self._time.setText(f"{self._clock(self._prog.value())} / {self._clock(total)}")
+            return
+        elapsed = self._elapsed()
+        self._prog.setValue(elapsed)
+        self._time.setText(f"{self._clock(elapsed)} / {self._clock(total)}")
+
+    def _on_seek_released(self) -> None:
+        """松手：换算成播放器时间轴上的位置再 seek，1.2 秒后核对有没有跳过去。"""
+        target = int(self._prog.value())
+        self._seek_target = target
+        self._view.seek(self._seg_base + target)
+        self._status.setText(f"跳到 {self._clock(target)}…")
+        self._seek_check.start(1200)
+
+    def _verify_seek(self) -> None:
+        """RTSP 回放是设备**现推**的流，不保证能 seek。
+
+        没有"能不能 seek"的接口可问，只能看结果：松手后位置没到目标附近，就判定
+        这一段不支持拖动，把进度条改成只读并说清怎么办——比留一根拖了没反应的条
+        诚实。
+        """
+        target = self._seek_target
+        self._seek_target = None
+        if target is None or self._closing or not self._seek_ok:
+            return
+        if abs(self._elapsed() - target) <= 2500:
+            return
+        self._seek_ok = False
+        self._prog.setEnabled(False)
+        self._status.setText("这一段不支持拖动，用左侧列表换段更快")
 
     # -- 列表 ------------------------------------------------------------
     def reload(self) -> None:
@@ -167,6 +296,8 @@ class PlaybackWindow(QWidget):
         self._tree.clear()
         self._records = []
         self._by_day = {}
+        self._retry.hide()
+        self._reset_progress()
         self._status.setText("正在读取录像列表…")
         self._load_token += 1
         threading.Thread(target=self._load_worker, args=(self._load_token,), daemon=True).start()
@@ -201,7 +332,9 @@ class PlaybackWindow(QWidget):
             return
         if error:
             self._status.setText(f"读取失败：{error}")
+            self._retry.show()
             return
+        self._retry.hide()
         items = records if isinstance(records, list) else []
         self._records = items
         if not items:
@@ -265,15 +398,30 @@ class PlaybackWindow(QWidget):
         if self._closing:
             return
         self._current = seg
+        self._reset_progress()
         self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒")
-        # 已经在播：让它原地换段，不重连、不黑屏。
+        # 已经在播：让它原地换段，不重连、不黑屏。热跳不换 RTSP 会话，播放器的
+        # position 继续往前走，所以要把当前位置记成本段的基线。
         if self._view.state in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED):
+            base = self._view.position()
             if camera_service().jump_playback(self._did, seg.start, seg.duration):
+                self._seg_base = base
                 return
         self._token += 1
         token = self._token
         self._status.setText(f"{_hhmmss(seg.start)} 正在打开…")
         threading.Thread(target=self._open_worker, args=(token, seg), daemon=True).start()
+
+    def _reset_progress(self) -> None:
+        """换段时把进度条归零（新会话从 0 开始，热跳的基线在 `_play` 里再补）。"""
+        self._seg_base = 0
+        self._seek_ok = True
+        self._seek_target = None
+        self._seek_check.stop()
+        self._prog.setValue(0)
+        self._prog.setEnabled(False)
+        self._prog_row.hide()
+        self._time.setText("--:--")
 
     def _open_worker(self, token: int, seg: RecordSegment) -> None:
         try:
@@ -305,6 +453,13 @@ class PlaybackWindow(QWidget):
             self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · 已播完")
         else:
             self._status.setText("本段已播完")
+        # 播到段尾：进度条推到满格（设备停推后 position 不一定再变）
+        total = self._seg_total()
+        if total > 0:
+            self._prog_row.show()
+            self._prog.setMaximum(total)
+            self._prog.setValue(total)
+            self._time.setText(f"{self._clock(total)} / {self._clock(total)}")
 
     # -- 收尾 ------------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802

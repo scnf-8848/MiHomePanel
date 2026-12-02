@@ -662,9 +662,34 @@ RTSP 会话**：
 `autoswitchtolive=0` 自己停，`CameraView` 新增的 `finished` 信号据此显示"已播完"，
 **不自动播下一段**——主场景是按小时跳着找事件，不是连续看。
 
+**进度条与拖动（2026-12-02 加）**：画面下方一行「进度条 + 00:12 / 01:00」。
+
+- 总长用**索引里的时长**，不用播放器的 `duration()`：RTSP 直播流的 duration 恒为
+  `-1`，拿它画进度条会永远不显示。
+- 进度要减掉 `_seg_base`：热跳不换 RTSP 会话，`position` 是从整条会话开始累计的，
+  不减基线就会显示成"第 8 分钟 / 共 1 分钟"。
+- 拖动走 `CameraView.seek()` → `QMediaPlayer.setPosition()`，**1.2 秒后核对**位置有
+  没有到目标附近；没到就判定这一段不支持拖动（设备是现推的流，本来就可能不可
+  seek），把滑杆改成只读并提示"用左侧列表换段更快"——不留一根拖了没反应的条。
+- 滑杆用 `SafeSlider`（滚轮只滚页面，不悄悄改进度）。
+
+**读索引前必须让出直播（2026-12-02 真机踩到的坑）**：设备同一时刻只认**一条** MISS
+会话。直播正推着的时候另开一条去读索引，设备干脆不回包——实测卡满 20 秒，界面只剩
+一句 `读取失败：读录像索引失败：timed out`。所以：
+
+1. 打开回放窗口时，详情页先把**自己的画面停掉**（`playbacks().release()`），
+   且必须在**建窗口之前**做——窗口一构造就开始读索引了；
+2. `CameraService.records()` 再兜一层：这一路还有消费者就先 `detach()`
+   （DELETE + PUT 同一条直播源：生产者被打断，没有消费者的流不会拨号）；
+3. Python 侧 HTTP 超时给 **45 秒**，比 Go 里 `Client.Records` 的 20 秒长——
+   否则两边同时到点，用户看到的是 urllib 的 `timed out`，而不是 go2rtc 报的
+   `miss: records timeout`，两种话该给的下一步动作完全不同；
+4. 失败时状态行右侧出现**「重试」**，不用关窗重开。
+
 **验证**：`scripts/verify_camera_playback.py`（URL 拼接 / 换源 / 索引解析 / 热跳降级 /
-三态探测）、`scripts/verify_playback_window.py`（三级懒加载 / 点段走 open / 在播走热跳 /
-关窗换回直播）。真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
+三态探测 / 读索引前让出直播）、`scripts/verify_playback_window.py`（三级懒加载 / 点段走
+open / 在播走热跳 / 关窗换回直播 / 进度与拖动的基线和降级）。
+真机协议层结论见 `docs/reference/mijia-desktop-video.md` §6.2。
 
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
 

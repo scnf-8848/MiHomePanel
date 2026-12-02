@@ -153,6 +153,43 @@ def main() -> int:
                     str(service.calls),
                 )
 
+        # 进度条：总长取索引里的时长（RTSP 的 duration() 是 -1），当前进度要减掉
+        # 热跳留的基线——热跳不重连，播放器 position 是整条会话的累计值。
+        win._current = RecordSegment(1796212649, 60)
+        check("总长来自索引", win._seg_total() == 60000, str(win._seg_total()))
+
+        win._seg_base = 0
+        win._view.position = lambda: 30000  # type: ignore[method-assign]
+        check("新起一段：进度 30s", win._elapsed() == 30000, str(win._elapsed()))
+
+        win._seg_base = 120000
+        win._view.position = lambda: 150000  # type: ignore[method-assign]
+        check("热跳后减基线", win._elapsed() == 30000, str(win._elapsed()))
+
+        win._view.position = lambda: 999000  # type: ignore[method-assign]
+        check("进度钳在段长内", win._elapsed() == 60000, str(win._elapsed()))
+
+        win._on_progress(0, -1)
+        check("进度条露出", not win._prog_row.isHidden())
+        check("滑杆量程=段长", win._prog.maximum() == 60000, str(win._prog.maximum()))
+
+        # 拖动：换算成播放器时间轴再 seek（基线要加回去）
+        seeked: list[int] = []
+        win._view.seek = lambda ms: seeked.append(ms)  # type: ignore[method-assign]
+        win._seg_base = 120000
+        win._prog.setValue(45000)
+        win._on_seek_released()
+        check("seek 加上基线", seeked == [165000], str(seeked))
+
+        # 没跳过去 → 判定这一段不支持拖动，滑杆变只读（不骗人）
+        win._seek_check.stop()  # 上一次松手起的核对定时器别插进来
+        win._seek_ok = True
+        win._seek_target = 45000
+        win._seg_base = 120000
+        win._view.position = lambda: 121000  # type: ignore[method-assign]
+        win._verify_seek()
+        check("seek 无效则只读", not win._seek_ok and not win._prog.isEnabled())
+
         win.close()
         pump(app, 0.2)
         check("关窗换回直播", any(c[0] == "set_live" for c in service.calls), str(service.calls))

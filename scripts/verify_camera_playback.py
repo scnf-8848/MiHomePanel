@@ -195,6 +195,24 @@ def main() -> int:
     finally:
         cam.urllib.request.urlopen = real_urlopen  # type: ignore[assignment]
 
+    # 7. 读索引前让出直播：设备同一时刻只认一条 MISS 会话。有人在看这一路时
+    #    要先掐掉生产者（否则索引请求石沉大海，20 秒零响应），没人看就别乱动。
+    svc4 = cam.CameraService()
+    rt4 = new_runtime()
+    events: list[tuple] = []
+    rt4.has_stream = lambda did: True  # type: ignore[method-assign]
+    rt4.consumers_of = lambda did: 1  # type: ignore[method-assign]
+    rt4.detach = lambda did: events.append(("detach", did))  # type: ignore[method-assign]
+    rt4.records = lambda did: [RecordSegment(100, 60)]  # type: ignore[method-assign]
+    svc4._runtime = rt4
+    svc4.records("111")
+    check("有人在看时先让出直播", events == [("detach", "111")], str(events))
+
+    events.clear()
+    rt4.consumers_of = lambda did: 0  # type: ignore[method-assign]
+    svc4.records("111")
+    check("没人看时不动直播", events == [], str(events))
+
     print(f"\n{OK} OK / {FAIL} FAIL")
     return 0 if FAIL == 0 else 1
 

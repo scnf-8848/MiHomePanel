@@ -665,6 +665,17 @@ class DetailDialog(QDialog):
                 self._p,
             )
             return
+        # 主动让出观看位：回放和直播共用同一个位，与其等 go2rtc 把流掐了、画面
+        # 变成一格错误提示，不如在这里就把自己的画面停到"点击播放"的空态。
+        # 这也是读索引的前提——设备同一时刻只认一条 MISS 会话，直播正推着的时候
+        # 索引请求会石沉大海（2026-12-02 实测 20 秒零响应）。必须在建窗口**之前**
+        # 做完：窗口一构造就开始读索引了。
+        if self._camera is not None:
+            try:
+                if not playbacks().release(self._camera, "打开录像回放"):
+                    self._camera.stop()
+            except Exception:  # noqa: BLE001 - 让出观看位失败不该拦住回放
+                pass
         win = PlaybackWindow(
             self.store.client,
             self.state.node,
@@ -672,11 +683,20 @@ class DetailDialog(QDialog):
             accent=self._accent,
             parent=self,
         )
-        win.closed.connect(lambda: setattr(self, "_playback_win", None))
+        win.closed.connect(self._on_playback_closed)
         self._playback_win = win
         win.show()
         win.raise_()
         win.activateWindow()
+
+    def _on_playback_closed(self) -> None:
+        """回放窗口关了：源已经在窗口里换回直播，这里把实时画面接回来。"""
+        self._playback_win = None
+        if not self.isVisible():
+            return  # 详情页已经关了（退出时统一收窗口会走到这里）
+        # 直接 `_start_camera` 而不是 `_auto_start_camera`：后者有"只自动起一次"的
+        # 闸门（`_cam_auto_started`），而且地址这时已经就绪，不需要重新取址。
+        QTimer.singleShot(0, self._start_camera)
 
     def _auto_start_camera(self) -> None:
         """打开详情页就自动起流：后台建会话 + 接画面，不用用户点播放。
