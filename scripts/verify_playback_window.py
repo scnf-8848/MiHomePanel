@@ -894,6 +894,125 @@ def main() -> int:
         took = time.monotonic() - started
         check("加载中关窗不卡", took < 1.0, f"{took:.2f}s")
         pump(app, 0.3)
+
+        # ---- 自动连播：段尾前热跳下一段 ---------------------------------
+        # 为什么要提前：0x10D 只能在"这一段还在推"时发，段尾一过会话就被设备
+        # 作废（实测两次 0 帧）；把 endtime 拉长也没用，设备按段推、段尾就停
+        # （probe_seg_cross.py：end=段尾+120s，段尾后 0 帧）。所以判据用
+        # _elapsed()，提前量 1.2 秒（probe_seg_chain.py：1.0/0.5/2.0 都是 0 断档，
+        # 0.2 会被吞）。
+        # 上一个用例把 camera_service 换成了 SlowService（读索引会卡住），
+        # 这里必须换回来，否则 win2 永远拿不到索引。
+        pw.camera_service = lambda: service  # type: ignore[assignment]
+        win2 = pw.PlaybackWindow(
+            FakeClient(), FakeNode(), theme.palette_for("light", "light"), accent="#3D7EFF"
+        )
+
+        def fake_play2(url: str) -> None:
+            win2._view._muted = True
+            win2._view._state = pw.CameraView.PLAYING
+
+        win2._view.play = fake_play2  # type: ignore[method-assign]
+        win2._RELEASE_WAIT = 0.05
+        pump(app, 1.5)
+        service.playback_source = True
+        first, second = service._records[0], service._records[1]
+        last = max(service._records, key=lambda s: s.start)
+
+        def jumps_now() -> int:
+            return len([c for c in service.calls if c[0] == "jump"])
+
+        def arm(seg, elapsed_ms: int) -> int:
+            win2._current = seg
+            win2._chain_armed = True
+            win2._switch_pending = False
+            win2._tail_prep = False
+            win2._prefetching = False
+            win2._view._state = pw.CameraView.PLAYING
+            win2._last_frame_at = time.monotonic()
+            win2._last_frames = win2._view.frames
+            win2._elapsed = lambda: elapsed_ms  # type: ignore[method-assign]
+            return jumps_now()
+
+        check(
+            "默认开自动连播",
+            win2._chain is True and win2._chain_box.isChecked(),
+            f"chain={win2._chain} checked={win2._chain_box.isChecked()}",
+        )
+        check("连播用例拿到索引", len(win2._records) >= 3, str(len(win2._records)))
+
+        base_jumps = arm(first, 57_500)  # 段尾前 2.5 秒（提前量 3000 减去缓冲）
+        win2._on_progress(0, 0)
+        # 连播一旦发出就停用本段判定，等受理回来（`_on_jumped` 落了 `_seg_base`）
+        # 再武装：受理前播放器常会先报一次 PLAYING 把 `_switch_pending` 清掉，而
+        # `_seg_base` 还是旧值，那几十毫秒里 `_elapsed` 仍顶着上一段的尾巴。
+        check("连播发出后停用本段判定", win2._chain_armed is False, str(win2._chain_armed))
+        pump(app, 0.3)
+        fired = [c for c in service.calls if c[0] == "jump"][base_jumps:]
+        check(
+            "段尾前自动跳下一段",
+            len(fired) == 1 and fired[0][1] == second.start,
+            str(fired),
+        )
+        check("连播换段更新当前段", win2._current is second, str(win2._current))
+
+        # 中间有空洞（运动检测录像常见）就不接：跳过那段空白会让画面莫名跳时间
+        gap_base = arm(second, 59_500)
+        win2._on_progress(0, 0)
+        pump(app, 0.2)
+        check("跨度不连播", jumps_now() == gap_base, str(service.calls[-3:]))
+
+        # 判据必须**接近段尾**才动手：段中就开始跳会把整段内容切成碎片
+        mid_base = arm(first, 30_000)
+        win2._on_progress(0, 0)
+        pump(app, 0.2)
+        check("段中不连播", jumps_now() == mid_base, str(service.calls[-3:]))
+
+        # 提前量必须盖住播放器缓冲：`_elapsed` 比设备侧落后 1–1.8 秒，按 1.2 秒发
+        # 会撞上已停推的会话（真机 03:31:26：jump=ok、5 秒 4 帧、落回重开断 19 秒）。
+        # 这条守的是常量本身——以后有人把它调小，真机上就会重现那次 19 秒。
+        check(
+            "提前量盖得住播放器缓冲",
+            win2._CHAIN_LEAD_MS >= 2000,
+            str(win2._CHAIN_LEAD_MS),
+        )
+
+        tail_base = arm(last, 29_500)
+        win2._on_progress(0, 0)
+        pump(app, 0.2)
+        check("最后一段不连播", jumps_now() == tail_base, str(service.calls[-3:]))
+
+        # 关掉开关：正在有一段播着，也不许自己跳
+        win2._chain_box.setChecked(False)
+        off_base = arm(first, 59_500)
+        win2._on_progress(0, 0)
+        pump(app, 0.2)
+        check("关掉开关不连播", jumps_now() == off_base and win2._chain is False,
+              f"chain={win2._chain}")
+
+        # 重新打开：连播时列表要跟着滚到下一段（树是惰性填充的，_reveal_seg
+        # 要自己把天/小时展开）
+        win2._chain_box.setChecked(True)
+        on_base = arm(first, 59_500)
+        win2._on_progress(0, 0)
+        pump(app, 0.3)
+        check("重新打开后继续连播", jumps_now() == on_base + 1, str(service.calls[-3:]))
+        item = win2._tree.currentItem()
+        payload = (item.data(0, pw.SEG_ROLE) or {}) if item is not None else {}
+        picked = payload.get("value")
+        check(
+            "连播时列表跟到下一段",
+            getattr(picked, "start", None) == second.start,
+            str(getattr(picked, "start", None)),
+        )
+
+        # 受理成功之后才复位（_on_jumped 里落基线的那一行旁边）
+        win2._chain_armed = False
+        win2._on_jumped(win2._token, True)
+        check("热跳成功后就绪", win2._chain_armed is True)
+        win2._frame_watch.stop()
+        win2.close()
+        pump(app, 0.2)
     finally:
         pw.camera_service = original  # type: ignore[assignment]
 

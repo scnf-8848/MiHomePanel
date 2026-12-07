@@ -24,6 +24,7 @@ from typing import Any
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QCheckBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -209,6 +210,29 @@ class PlaybackWindow(QWidget):
     _PREFETCH_FIRST_FRAME = 8.0
     #: 没选段时右侧占位页的文案（段尾止损会临时改成"这一段已播完"）。
     _PLACEHOLDER_TEXT = "在左侧选择一段录像开始播放"
+    #: 自动连播：段尾前多久发那次热跳（毫秒）。
+    #:
+    #: 为什么**必须在段尾之前**：``0x10D`` 的载荷是
+    #: ``{"sessionid","starttime","endtime","offset","speed",...}``，没有 duration
+    #: 字段——"按 duration 停推"实际是"推到 endtime 就停"。而设备是**按段**推的：
+    #: 把 endtime 拉到段尾 +120 秒，它照样在段尾停、会话随即作废
+    #: （``scripts/out/probe_seg_cross.py``：段尾后 3 秒 0 帧，且 endtime 还在未来
+    #: 时热跳也是 0 帧）。所以想不断播，只能赶在停推前换到下一段。
+    #:
+    #: 提前量实测（``probe_seg_chain.py``，同一台 069a01，采样 20 秒）：
+    #:   lead=2.0s → 最大断档 **0.00 s**，跳后 200 帧
+    #:   lead=1.0s → 最大断档 **0.00 s**，跳后 175 帧
+    #:   lead=0.5s → 最大断档 **0.00 s**，跳后 167 帧
+    #:   lead=0.2s → 失败（跳后冻 10.66 s）——命令到得太晚，设备已停在段尾
+    #:
+    #: **但那个 lead 是"设备侧还剩多少"**，不是 ``_elapsed()``。真窗口里两者差着
+    #: 一个播放器缓冲（``probe_seg_chain_ui.py``）：
+    #:   ``_elapsed`` 显示距段尾 1158 ms → 设备侧只剩几百毫秒 → ``jump=ok`` 但
+    #:   5 秒只出 4 帧，落回重开，真机看到 19 秒断档（03:31:31 日志）。
+    #: 反推缓冲：1158 ms 失败、2000 ms 成功，即播放器比设备侧**落后 1.0–1.8 秒**。
+    #: 所以取 3000：设备侧实际还剩 1.2–2.0 秒，落在探针验证过的安全区里。
+    #: 代价是每段少看 3 秒——比失败后那 19 秒便宜得多。
+    _CHAIN_LEAD_MS = 3000
 
     def __init__(
         self,
@@ -284,6 +308,11 @@ class PlaybackWindow(QWidget):
         #: 本段在**播放器时间轴**上的起点。热跳不重连，播放器的 position 是从整条
         #: 会话开始算的，所以要减掉这个基线才是"本段播到第几秒"。
         self._seg_base = 0
+        #: 自动连播开关（见 ``_CHAIN_LEAD_MS`` 与 ``_chain_check``）
+        self._chain = True
+        #: 这一段的连播跳转已经发出去 / 还没到该发的时机。**只在跳转受理成功或
+        #: 新会话起播成功后才复位**：``_play`` 里复位会在基线更新前又触发一次。
+        self._chain_armed = True
         self._seek_check = QTimer(self)
         self._seek_check.setSingleShot(True)
         self._seek_check.timeout.connect(self._verify_seek)
@@ -435,6 +464,19 @@ class PlaybackWindow(QWidget):
         self._retry.clicked.connect(self._on_retry)
         self._retry.hide()
         head.addWidget(self._retry, 0)
+        # 连播开关：默认开。它只接**紧邻**的下一段（中间有空洞就停下等用户），
+        # 所以开着也不会在"找事件"的场景里自己跑到别的时间去。
+        self._chain_box = QCheckBox("自动连播", self)
+        self._chain_box.setChecked(True)
+        self._chain_box.setCursor(Qt.PointingHandCursor)
+        self._chain_box.setStyleSheet(
+            f"QCheckBox{{color:{palette.text_soft};font-size:12px;spacing:5px;}}"
+        )
+        self._chain_box.setToolTip(
+            "一段播完自动接下一段，段与段之间约 0.2 秒；只接紧邻的下一段"
+        )
+        self._chain_box.toggled.connect(self._on_chain_toggled)
+        head.addWidget(self._chain_box, 0)
         right.addLayout(head)
         self._view = CameraView(
             palette, accent or palette.accent, self, allow_popout=False
@@ -548,6 +590,78 @@ class PlaybackWindow(QWidget):
         elapsed = self._elapsed()
         self._prog.setValue(elapsed)
         self._time.setText(f"{self._clock(elapsed)} / {self._clock(total)}")
+        self._chain_check(total, elapsed)
+
+    def _on_chain_toggled(self, on: bool) -> None:
+        self._chain = bool(on)
+        # 关掉再打开时重新武装：中途关掉的那一段不该续上
+        if on:
+            self._chain_armed = True
+
+    def _chain_check(self, total: int, elapsed: int) -> None:
+        """段尾前把下一段接上（自动连播）。
+
+        判据用 ``_elapsed()``（段内已播毫秒）而不是"帧停了没有"：帧停的时候设备
+        已经停推，那条会话也作废了，热跳发不进去——所以必须**提前**。
+
+        只在下一段与当前段首尾相接时才续：中间有空洞（运动检测录像常见）说明
+        那段时间没录，硬接过去会让画面莫名跳到几分钟后。这种情况维持原行为，
+        停在"这一段已播完 · 选下一段继续"。
+        """
+        if not self._chain or not self._chain_armed or self._current is None:
+            return
+        if self._switch_pending or self._tail_prep or self._prefetching:
+            return
+        if total <= self._CHAIN_LEAD_MS or elapsed < total - self._CHAIN_LEAD_MS:
+            return
+        nxt = self._next_segment(self._current)
+        if nxt is None or nxt.start != self._current.start + self._current.duration:
+            return
+        self._chain_armed = False
+        applog.log(
+            "camera",
+            f"回放连播 {_hhmmss(self._current.start)} → {_hhmmss(nxt.start)}"
+            f" 剩余={total - elapsed}ms",
+        )
+        self._reveal_seg(nxt)
+        self._play(nxt)
+
+    def _reveal_seg(self, seg: RecordSegment) -> None:
+        """把列表滚到 ``seg`` 并选中它（连播时列表要跟着画面走）。
+
+        树是**惰性填充**的：天/小时没展开过就没有子项。这里按索引里的日期和
+        小时逐级展开，展开信号是同步的（``itemExpanded`` 直连 ``_on_expanded``），
+        所以展开完立刻就能找到目标项。
+        """
+        try:
+            day = datetime.fromtimestamp(seg.start).date()
+        except (OSError, OverflowError, ValueError):
+            return
+        hour = datetime.fromtimestamp(seg.start).hour
+        for i in range(self._tree.topLevelItemCount()):
+            top = self._tree.topLevelItem(i)
+            top_data = top.data(0, SEG_ROLE) or {}
+            if top_data.get("kind") != "day" or top_data.get("value") != day:
+                continue
+            if not top.isExpanded():
+                top.setExpanded(True)
+                self._set_arrow(top, True)
+            for j in range(top.childCount()):
+                hour_item = top.child(j)
+                hour_data = hour_item.data(0, SEG_ROLE) or {}
+                if hour_data.get("kind") != "hour" or hour_data.get("value") != (day, hour):
+                    continue
+                if not hour_item.isExpanded():
+                    hour_item.setExpanded(True)
+                    self._set_arrow(hour_item, True)
+                for k in range(hour_item.childCount()):
+                    item = hour_item.child(k)
+                    data = item.data(0, SEG_ROLE) or {}
+                    value = data.get("value")
+                    if data.get("kind") == "seg" and getattr(value, "start", 0) == seg.start:
+                        self._tree.setCurrentItem(item)
+                        self._tree.scrollToItem(item)
+                        return
 
     def _on_seek_released(self) -> None:
         """松手：回放流本身不可 seek，改用 go2rtc 的段内 ``offset`` 热跳。
@@ -1008,6 +1122,9 @@ class PlaybackWindow(QWidget):
             self._reopen(seg, fresh=True)
             return
         self._seg_base = self._jump_base
+        # 新段的基线已经落到 ``_seg_base``，现在才允许下一次连播判定
+        # （早一步复位的话，``_elapsed`` 还是上一段的尾巴，会立刻再触发一次）。
+        self._chain_armed = True
         if self._prefetching:
             # 预拉被接住了：把画面从占位页换回播放器，并把用户点开的声音接回来
             # （预拉那次 ``play()`` 把开关重置成了静音，不是用户干的）。
@@ -1625,6 +1742,8 @@ class PlaybackWindow(QWidget):
         # 新会话已经起来了，止损那一轮到此为止（后面若再播到段尾会重新开一轮）
         self._tail_prep = False
         self._tunnel_ready = False
+        # 新会话从 0 开始，连播判定重新武装（``_reset_progress`` 刚把基线清零）
+        self._chain_armed = True
         # 地址到手之后剩下的就是拨号 + 等 GOP：这一段照样会给超时，重新起表
         self._arm_watch(15000)
 
