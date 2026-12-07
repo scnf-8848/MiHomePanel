@@ -188,6 +188,21 @@ def explain_stream_error(raw: str) -> str:
 #: 复用隧道。代价是这段时间里仍占着设备的一个观看位（设备上限 3 路）。
 RELAY_IDLE_SECONDS = 120.0
 
+#: 删掉流之后，等多久再关 socket / 再开新会话（秒）。
+#:
+#: **这是 2026-12-08 用真机探针跑出来的，不是拍的**：``drop_source`` 只是让
+#: go2rtc DELETE 一条流，producer 的 ``Close`` 是**异步**的，那条 MSG_CLOSE
+#: 要经 relay 才发得出去。如果紧接着就 ``_close_relay`` 把 UDP socket 关掉，
+#: MSG_CLOSE 一半时候根本没发出去 —— 设备于是仍认为"还有一条会话在推"，
+#: 新会话（INIT + 0x10D）一律不回包，go2rtc 侧只剩
+#: ``read udp … i/o timeout``，界面上就是"一直转圈 / 播几秒冻住"。
+#:
+#: 探针（同一台 069a01，段尾之后要切下一段）：
+#:   gap=0   → 连续 3 档等待（1.2 / 2.5 / 5.0 s）全是 0 帧
+#:   gap=0.3 → 15 秒出 204 帧，从发起到出画 2.95 秒
+#: 所以每一条"删流 → 关隧道"和"删流 → 立刻 PUT 新源"的路径都要先等这一下。
+_DROP_GAP = 0.3
+
 def _exe_name() -> str:
     return "go2rtc.exe" if sys.platform == "win32" else "go2rtc"
 
@@ -614,6 +629,9 @@ class Go2rtcRuntime:
         if src is None:
             return False
         self.drop_source(did)
+        # 删流之后要等生产者真的走完、MSG_CLOSE 发出去，再 PUT 同一条源：
+        # 否则设备还认为旧会话在推，读索引照样 20 秒零响应（见 ``_DROP_GAP``）。
+        time.sleep(_DROP_GAP)
         try:
             self.set_source(src)
         except CameraError:
@@ -628,7 +646,17 @@ class Go2rtcRuntime:
         """
         name = self.stream_name(did)
         try:
-            body = self._call("GET", "api/xiaomi/records", name=name, channel="0", bytes="24")
+            # 22 秒：Go 侧 ``Client.Records`` 自己 20 秒就放弃，这里只兜住"HTTP
+            # 请求本身排不上队"的情况（producer 卡在 read udp 时真会遇到，2026-12-08
+            # 真机等了 46 秒）。正常读一次 0.35 秒，这个上限不会被碰到。
+            body = self._call(
+                "GET",
+                "api/xiaomi/records",
+                name=name,
+                channel="0",
+                bytes="24",
+                _timeout=22.0,
+            )
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
             raise CameraError("设备没有响应（可能刚断开上一路画面）", "device_timeout") from exc
         if not body.get("ok"):
@@ -1198,6 +1226,8 @@ class CameraService:
                 # 直播若命中回放票就会放出几天前的录像。
                 self._pvr_ports.setdefault(did, set()).add(old.port)
             rt.drop_source(did)
+            # 让 producer 先把 MSG_CLOSE 发出去，再关隧道（见 ``_DROP_GAP``）
+            time.sleep(_DROP_GAP)
             self._close_relay(did)
             timing.mark("切回直播：换新隧道", did)
         avoid = self._pvr_ports.get(did, set()) if playback is None else set()
@@ -1422,13 +1452,18 @@ class CameraService:
     def reset_relay(self, did: str) -> None:
         """立刻关掉这一路的 relay（不等闲置 TTL），并把流一起删掉。
 
-        读索引重试前要用它：``release()`` 现在会把 relay 留 120 秒，而重试要的正是一条
-        **新**隧道——半死的会话（握手完成、上游已断）在上面再试一次只会再超时。
+        读索引重试、回放换段重开都走它：``release()`` 现在会把 relay 留 120 秒，
+        而这两种场景要的正是一条**新**隧道——半死的会话（握手完成、上游已断）
+        在上面再试一次只会再超时。
+
+        删流与关 socket 之间必须留 ``_DROP_GAP``：那条流的生产者关闭时才发
+        MSG_CLOSE，紧接着关 socket 会让消息丢掉，设备以为会话还在（见该常量）。
         """
         with self._lock:
             runtime = self._runtime
             if runtime is not None and runtime.running:
                 runtime.drop_source(did)
+            time.sleep(_DROP_GAP)
             self._close_relay(did)
 
     def _idle_relay(self, did: str) -> None:
@@ -1747,6 +1782,7 @@ class CameraService:
                 # 记下回放端口：下次直播开流要绕开它，别命中回放的换票缓存。
                 self._pvr_ports.setdefault(did, set()).add(session.port)
             rt.drop_source(did)
+            time.sleep(_DROP_GAP)  # 先让 MSG_CLOSE 发出去，再关 socket（见 _DROP_GAP）
             self._close_relay(did)
             timing.mark("退出回放：关掉旧隧道", did)
             return True
@@ -1769,6 +1805,7 @@ class CameraService:
             if rt is None or not rt.running or not rt.has_stream(did):
                 return False
             rt.drop_source(did)
+            time.sleep(_DROP_GAP)  # 先让 MSG_CLOSE 发出去，再关 socket（见 _DROP_GAP）
             self._close_relay(did)
             timing.mark("让出设备：关掉旧隧道", did)
             return True

@@ -141,9 +141,13 @@ class PlaybackWindow(QWidget):
     #: 读一次索引最多试几次。远程中继的 UDP 握手和后面 MISS 的 32108 握手都会偶发
     #: 无响应（2026-12-02 真机：失败后手动点一次「重试」通常就过去了），所以这里
     #: 自动重试，而且**每次换一条新 relay**——在坏会话上重试是白等。
-    _ATTEMPTS = 3
+    #:
+    #: 只试 2 次：单次上限 22 秒（见 ``Go2rtcRuntime.records``），试 3 次就意味着
+    #: "设备真不理人"时要干等 70 秒（2026-12-08 真机就只等到第 1 次、46 秒）。
+    #: 换隧道之后第二次通常就成，剩下的事交给用户点重试。
+    _ATTEMPTS = 2
     #: 每次重试前等多久（秒），按次序取；次数多于表长就沿用最后一个。
-    _RETRY_DELAYS = (1.0, 2.0)
+    _RETRY_DELAYS = (1.0,)
     #: 起播失败后自动重铺源再试几次。和读索引同一个道理：go2rtc 在 RTSP 的
     #: DESCRIBE 里同步拨号，拨不通就直接回 404（0.5 秒），而这条路上的两段 UDP
     #: 握手都会偶发无应答。重试时**必须换隧道**（``reset_relay``）：半死的 relay
@@ -151,7 +155,9 @@ class PlaybackWindow(QWidget):
     _OPEN_ATTEMPTS = 2
     #: 起播重试前等多久（秒）。比读索引那档长：设备刚被读索引用过一条 MISS 会话，
     #: 侧释放要几秒，拨号太快会被当成"还有一条在推"直接拒绝。
-    _OPEN_DELAYS = (1.5, 3.0)
+    #: 注意 ``_reopen(fresh=True)`` 内部还会 reset + 等 ``_RELEASE_WAIT``，所以这里
+    #: 只补一小段，别让"两次重试"叠成十几秒。
+    _OPEN_DELAYS = (0.6, 1.5)
     #: 读完索引到起回放之间至少隔多久（秒）。**收索引后必须换隧道**（见
     #: ``_load_worker``），换完设备侧那条会话就被 MSG_CLOSE 放掉了，所以这里
     #: 只需要给 go2rtc 的流 DELETE 留一点点时间，不再需要原来的 1.5 秒。
@@ -168,6 +174,23 @@ class PlaybackWindow(QWidget):
     #: 冻住而音频继续，这时换条隧道重开通常就能接上；但一直救下去会反复打设备
     #: （真机上打出过 ``auth: failed code=3``），所以只给一次，第二次交给人。
     _RECOVER_ATTEMPTS = 1
+    #: ``reset_relay`` 与 ``open`` 之间再等多久（秒）。
+    #:
+    #: 2026-12-08 真机探针（同一台 069a01，段尾之后切下一段）：
+    #:   gap=0（旧行为）              → 连续 3 档等待（1.2 / 2.5 / 5.0 s）全 0 帧
+    #:   gap=0.3 + 等 1.5 s（停播放器）→ 264 帧，open 1.08 s
+    #:   gap=0.3 + 等 1.5 s（播放器还在重连死地址）→ 0 帧，state=error
+    #: 后一条是探针自己的问题（产品里换段前 ``show_progress`` 会 ``setSource(QUrl())``
+    #: 断开旧连接，回放窗口还关了自动重连），但也说明"旧连接没断"才是主要杀手。
+    #: 取 2.0 秒：探针 1.5 秒就够，留 0.5 秒余量；失败还有一次自动重试。
+    _RELEASE_WAIT = 2.0
+    #: 多久没新帧就认为"设备已经停推"（秒）。
+    #:
+    #: 这是"段尾"的**唯一可靠判据**：RTSP 直播流不会发 EndOfMedia，设备按 duration
+    #: 停推之后播放器既不报错也不进 STOPPED，只是画面冻住、``state`` 仍是 playing、
+    #: ``position`` 照走。真机日志里正是这样：段播完了 `state=playing`，界面于是
+    #: 继续走热跳 —— 而那条会话设备已经放弃了，热跳一律 0 帧。
+    _STALL_SECONDS = 0.8
 
     def __init__(
         self,
@@ -210,6 +233,10 @@ class PlaybackWindow(QWidget):
         self._recover_tries = 0
         #: 上一次点段的时刻，用来吞掉同段连点（点一下没反应又点一下）
         self._last_play_at = 0.0
+        #: 最后一次"帧数有变化"的时刻（``monotonic``）。段尾设备停推时帧数就冻住，
+        #: 这是判断"还能不能热跳"的唯一可靠依据（见 ``_STALL_SECONDS``）。
+        self._last_frame_at = time.monotonic()
+        self._last_frames = 0
         #: 索引读完的时刻（``monotonic``）。见 ``_on_loaded``：设备侧会话还没释放
         self._loaded_at = 0.0
         #: 进度条能不能拖。新组件支持段内 offset 热跳；旧组件只能只读。
@@ -228,6 +255,12 @@ class PlaybackWindow(QWidget):
         self._frame_watch = QTimer(self)
         self._frame_watch.setSingleShot(True)
         self._frame_watch.timeout.connect(self._on_frame_timeout)
+        #: 帧活动心跳：每 400 ms 看一眼帧数有没有涨，用来判"设备还在推 / 已经段尾停推"。
+        #: 不在 ``_on_position`` 里判——那个信号没有新帧也照走。
+        self._frame_tick = QTimer(self)
+        self._frame_tick.setInterval(400)
+        self._frame_tick.timeout.connect(self._tick_frames)
+        self._frame_tick.start()
         _OPEN.append(weakref.ref(self))
         self._loaded.connect(self._on_loaded)
         self._note.connect(self._on_note)
@@ -785,12 +818,18 @@ class PlaybackWindow(QWidget):
         service = camera_service()
         # 每个窗口问一次组件能力：旧组件没有 offset，进度条只读（结果在 runtime 缓存）
         self._seek_cap = service.seek_supported(self._did)
-        # 已经在放回放（不管是 PLAYING 还是卡在 LOADING / 出错）：让 producer 原地
-        # 换段，别 DELETE+PUT 重起一条。重起等于新开一条 MISS 会话，而设备同一时刻
-        # 只认一条 —— 新的一条就一直在初连上等到超时，真机上表现成"一直在加载"。
+        # 已经在放回放：让 producer 原地换段（热跳），别 DELETE+PUT 重起一条。
+        #
+        # **但"还在放"必须以帧为准**：段播到尾巴时设备按 duration 停推，播放器既不
+        # 报错也不进 STOPPED（RTSP 直播流没有 EOS），只是画面冻住。这时热跳接口照
+        # 样回 ok，那条会话其实已经被设备放弃，一帧都不来 —— 2026-12-08 真机与探针
+        # 都是这个结果（段尾后热跳 0 帧、段中热跳 6 秒 93 帧）。所以先看帧还动不动。
+        stalled = self._stalled()
         if (
-            self._view.state in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED)
-            or service.is_playback(self._did)
+            not stalled
+            and service.is_playback(self._did)
+            and self._view.state
+            in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED)
         ):
             # **热跳必须去后台**：这是一个 HTTP 请求，producer 若卡在 ``read udp``
             # 上，请求排在它后面根本轮不到处理。以前在主线程调、超时还是 45 秒，
@@ -805,6 +844,19 @@ class PlaybackWindow(QWidget):
             threading.Thread(
                 target=self._jump_worker, args=(token, seg), daemon=True
             ).start()
+            return
+        if stalled:
+            # 上一段已经停推（多半是播到段尾）：热跳换不动，只能换一条新会话。
+            # 先把画面停在加载态、把旁路音频停掉——否则冻住的画面旁边声音还在响。
+            gap = time.monotonic() - self._last_frame_at
+            applog.log(
+                "camera",
+                f"回放换段 start={_hhmmss(seg.start)} 上一段已停推"
+                f"（{gap:.1f} 秒无新帧），改走新会话",
+            )
+            self._view.silence_audio()
+            self._view.show_progress("正在切换…")
+            self._reopen(seg, fresh=True)
             return
         # 热跳接不上（producer 真没了）才落回完整取流：先把画面停在加载态，
         # 否则播放器空态的播放键会留在那里，点了也没有对应的段。
@@ -856,7 +908,8 @@ class PlaybackWindow(QWidget):
                 "camera",
                 f"回放换段 start={_hhmmss(seg.start)} jump=fail state={self._view.state}",
             )
-            self._reopen(seg)
+            self._view.show_progress("正在切换…")
+            self._reopen(seg, fresh=True)
             return
         self._seg_base = self._jump_base
         applog.log(
@@ -959,6 +1012,26 @@ class PlaybackWindow(QWidget):
         self._retry.show()
 
     # -- 首帧看门狗 ------------------------------------------------------
+    def _tick_frames(self) -> None:
+        """400 ms 一次：帧数涨了就刷新``_last_frame_at``（判断"设备还在推"）。
+
+        不看 ``position``：RTSP 直播流没有时间轴可 seek，没有新帧时播放时钟照样
+        往前跑，段尾之后 ``position`` 还能继续增加几秒。
+        """
+        if self._closing:
+            return
+        try:
+            frames = self._view.frames
+        except RuntimeError:  # 播放器底层已销毁
+            return
+        if frames != self._last_frames:
+            self._last_frames = frames
+            self._last_frame_at = time.monotonic()
+
+    def _stalled(self) -> bool:
+        """设备是不是已经停推（段尾/断流）。见 ``_STALL_SECONDS``。"""
+        return (time.monotonic() - self._last_frame_at) > self._STALL_SECONDS
+
     def _arm_watch(self, timeout_ms: int) -> None:
         self._frame_watch.start(timeout_ms)
 
@@ -1088,11 +1161,17 @@ class PlaybackWindow(QWidget):
         service = camera_service()
         if fresh:
             # 换隧道必须在后台做（要拿取流服务锁）。半死的 relay 上重铺一万次
-            # 也是同一个 404，所以先把它关掉——close 会顺手给 relay 发 MSG_CLOSE。
+            # 也是同一个 404，所以先把它关掉——``reset_relay`` 会先删流、留
+            # ``_DROP_GAP`` 让 MSG_CLOSE 发出去，再关 socket。
             try:
                 service.reset_relay(self._did)
             except Exception:  # noqa: BLE001 - 清理失败不该拦住重试
                 pass
+            # 再等设备真的放掉那条 MISS 会话（见 ``_RELEASE_WAIT`` 的探针数据）：
+            # 不等就 PUT 新源，设备仍当成"还有一条在推"，新会话一直不回包。
+            if self._closing or token != self._token:
+                return
+            time.sleep(self._RELEASE_WAIT)
         try:
             url = service.open(
                 self._client,
@@ -1170,6 +1249,7 @@ class PlaybackWindow(QWidget):
         self._token += 1
         self._load_token += 1
         self._frame_watch.stop()
+        self._frame_tick.stop()
         try:
             self._view.stop()
             self._view.release_player()

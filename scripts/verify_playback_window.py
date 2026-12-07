@@ -165,6 +165,14 @@ def main() -> int:
             win._view._state = pw.CameraView.PLAYING
 
         win._view.play = fake_play  # type: ignore[method-assign]
+        # 真机上换新会话要给设备 1.5 秒释放会话（见 _RELEASE_WAIT 的探针数据），
+        # 测试里不占真实时间；帧活动时间戳同理，真机由 _tick_frames 每 400 ms 刷。
+        win._RELEASE_WAIT = 0.05
+
+        def feed() -> None:
+            """模拟"设备还在推"：真机由 ``_tick_frames`` 做这件事。"""
+            win._last_frame_at = time.monotonic()
+            win._last_frames = win._view.frames
 
         # 列表提示必须在**左侧列表区**，不能跑到右侧状态行（2026-12-03 用户要求）。
         # 此刻事件循环还没转过，后台线程即使读完了，`_loaded` 也还是排队状态。
@@ -237,8 +245,11 @@ def main() -> int:
                 str(opened),
             )
             check("地址交给播放器", bool(played), str(played))
+            # open(playback) 之后 go2rtc 里这一路就是回放源；热跳的前提之一
+            service.playback_source = True
 
             if len(seg_items) > 1:
+                feed()  # 设备还在推（帧在涨）→ 可以热跳
                 win._on_item_clicked(seg_items[1], 0)
                 pump(app, 0.3)
                 check(
@@ -258,6 +269,7 @@ def main() -> int:
 
             service.jump_playback = _slow_jump
             win._last_play_at = 0.0
+            feed()
             started = time.monotonic()
             win._play(service._records[2])
             spent = time.monotonic() - started
@@ -272,6 +284,7 @@ def main() -> int:
             # 只认一条，新那条会一直卡在初连——真机上就是"回放一直在加载"。
             service.playback_source = True
             win._view._state = pw.CameraView.LOADING
+            feed()
             jumps = len([c for c in service.calls if c[0] == "jump"])
             opens = len([c for c in service.calls if c[0] == "open"])
             third = (seg_items[2].data(0, pw.SEG_ROLE) or {}).get("value") or win._current
@@ -287,6 +300,7 @@ def main() -> int:
             # LOADING；否则播放键和"正在切换"叠在一起，新帧也不会被消费。
             win._view._state = pw.CameraView.PAUSED
             jumps = len([c for c in service.calls if c[0] == "jump"])
+            feed()
             # 隔了一段时间再点（同段 0.35 秒内连点会被去抖吞掉，见下一条）
             win._last_play_at = 0.0
             win._play(third)
@@ -309,6 +323,25 @@ def main() -> int:
             check("同段连点不会重复热跳",
                 len([c for c in service.calls if c[0] == "jump"]) == jumps,
                 str(service.calls))
+
+            # **段尾之后必须换新会话**：设备按 duration 停推之后，热跳接口照样回
+            # ok、但一帧都不来（2026-12-08 探针：段尾后热跳 6 秒 0 帧，段中 93 帧）。
+            # 判据是"帧数不再涨"，这里把时间戳退到 3 秒前模拟段尾。
+            win._last_frame_at = time.monotonic() - 3.0
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            resets = len([c for c in service.calls if c[0] == "reset_relay"])
+            opens = len([c for c in service.calls if c[0] == "open"])
+            win._last_play_at = 0.0
+            win._play(service._records[1])
+            pump(app, 0.8)
+            check("段尾后不再热跳",
+                  len([c for c in service.calls if c[0] == "jump"]) == jumps,
+                  str(service.calls))
+            check("段尾后换新会话（reset + open）",
+                  len([c for c in service.calls if c[0] == "reset_relay"]) > resets
+                  and len([c for c in service.calls if c[0] == "open"]) > opens,
+                  str(service.calls))
+            feed()
             win._frame_watch.stop()
             service.playback_source = False
 
@@ -494,6 +527,7 @@ def main() -> int:
         win4 = pw.PlaybackWindow(FakeClient(), FakeNode(),
                                  theme.palette_for("light", "light"), accent="#3D7EFF")
         win4._view.play = lambda url: None  # type: ignore[method-assign]
+        win4._RELEASE_WAIT = 0.05  # 真机要给设备 1.5 秒释放会话，测试里不等
         pump(app, 0.5)
         seg = broken._records[0]
         win4._play(seg)
@@ -502,7 +536,7 @@ def main() -> int:
         # 播放器报"打不开"：本窗口应自己重铺源（不是重连同一个死地址）
         win4._view._state = pw.CameraView.ERROR
         win4._on_view_state(pw.CameraView.ERROR)
-        pump(app, 1.9)  # _OPEN_DELAYS 第一档 1.5 s
+        pump(app, 1.9)  # _OPEN_DELAYS 第一档 0.6 s + 换隧道 + 重铺源
         check("起播失败自动重铺源",
               len([c for c in broken.calls if c[0] == "open"]) > opens_before,
               str(broken.calls))
