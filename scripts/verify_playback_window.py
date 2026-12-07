@@ -538,6 +538,67 @@ def main() -> int:
             win._prefetch_ok = False
             win._prefetch_seg = None
             win._tail_prep = False
+
+            # —— 2026-12-08 真机 02:41:53 那次的三个坑，都是"点了转 7–18 秒"的来源。
+            # ① 帧计数器归零不是"出了新帧"：``release_player()` / ``play()`` 都会清零，
+            #    用 ``!=`` 判就会把"最后出帧时刻"刷成现在，``_stalled()`` 立刻变 False。
+            win._last_frames = 40
+            win._last_frame_at = time.monotonic() - 5.0
+            at_before = win._last_frame_at
+            win._view._frames = 0
+            win._prefetching = True
+            win._switch_pending = False
+            win._tick_frames()
+            check(
+                "帧计数归零不刷新最后出帧时刻",
+                win._last_frame_at == at_before and not win._prefetch_ok,
+                f"moved={win._last_frame_at != at_before} ok={win._prefetch_ok}",
+            )
+            check(
+                "帧计数归零仍算停推",
+                win._stalled(),
+                f"last_frames={win._last_frames}",
+            )
+            win._prefetching = False
+
+            # ② 止损窗口里点击：绝不热跳。那一刻会话已被 ``release_player`` 销毁，
+            #    热跳只会排到不存在的 producer 上，等 3 秒超时再落回重开。
+            win._tail_prep = True
+            win._tunnel_ready = False
+            win._view._frames = 40
+            win._last_frames = 40
+            # 真机那次就是这里出的问题：``release_player()`` 把帧计数清零，旧代码
+            # 当成"出了新帧"，把最后出帧时刻刷成**现在**，于是 ``_stalled()`` 变
+            # False，点击被判成"还在播"→ 去热跳一条已经拆掉的会话。
+            win._last_frame_at = time.monotonic()
+            win._switch_pending = False
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            opens = len([c for c in service.calls if c[0] == "open"])
+            win._current = segs_now[0]
+            win._last_play_at = 0.0
+            win._play(segs_now[1])
+            pump(app, 0.4)
+            check(
+                "止损窗口里点击不热跳",
+                len([c for c in service.calls if c[0] == "jump"]) == jumps,
+                str(service.calls[-3:]),
+            )
+            check(
+                "止损窗口里点击先等后台收尾",
+                len([c for c in service.calls if c[0] == "open"]) == opens,
+                str(service.calls[-3:]),
+            )
+            win._tail_prep = False
+
+            # ③ 预拉一直不出首帧：丢弃它，别让用户点击时先白等 3 秒再撞一次失败。
+            win._prefetching = True
+            win._prefetch_ok = False
+            win._on_prefetch_stalled()
+            check(
+                "预拉一直没首帧就丢弃",
+                not win._prefetching and not win._tail_prep and not win._prefetch_ok,
+                f"prefetching={win._prefetching} tail={win._tail_prep}",
+            )
             win._prefetch_seg = segs_now[1]
             win._on_prefetched(win._token, "rtsp://127.0.0.1:8554/cam_111", "")
             tail_before = win._tail_prep
