@@ -118,7 +118,8 @@ class FakeService:
         self.calls.append(("open", playback))
         return "rtsp://127.0.0.1:8554/cam_111"
 
-    def jump_playback(self, did, start, duration, offset=0):
+    def jump_playback(self, did, start, duration, offset=0, *, timeout=3.0):
+        #: 热跳在后台线程发，`timeout` 由窗口传（3 秒判死，见 _JUMP_TIMEOUT）
         self.calls.append(("jump", start, duration, offset))
         return True
 
@@ -246,6 +247,26 @@ def main() -> int:
                     str(service.calls),
                 )
 
+            # **热跳不能占主线程**：它是 HTTP 请求，producer 卡在 read udp 时
+            # 要排在后面等。以前在主线程同步调、超时 45 秒，真机上界面冻了 71 秒
+            # （2026-12-07）。现在 _play 只起线程，必须立刻返回。
+            original_jump = service.jump_playback
+
+            def _slow_jump(*args, **kwargs):
+                time.sleep(1.0)
+                return True
+
+            service.jump_playback = _slow_jump
+            win._last_play_at = 0.0
+            started = time.monotonic()
+            win._play(service._records[2])
+            spent = time.monotonic() - started
+            check("热跳不占主线程", spent < 0.2, f"{spent:.2f}s")
+            pump(app, 1.3)
+            service.jump_playback = original_jump
+            win._switch_pending = False
+            win._frame_watch.stop()
+
             # 播放器还没到 PLAYING（卡在 LOADING / 报过错）但 producer 已经是回放源：
             # 仍然要先热跳。走 open() 就是 DELETE+PUT 重起一条 MISS 会话，而设备
             # 只认一条，新那条会一直卡在初连——真机上就是"回放一直在加载"。
@@ -266,18 +287,28 @@ def main() -> int:
             # LOADING；否则播放键和"正在切换"叠在一起，新帧也不会被消费。
             win._view._state = pw.CameraView.PAUSED
             jumps = len([c for c in service.calls if c[0] == "jump"])
+            # 隔了一段时间再点（同段 0.35 秒内连点会被去抖吞掉，见下一条）
+            win._last_play_at = 0.0
             win._play(third)
-            pump(app, 0.15)
+            pump(app, 0.4)
             check(
                 "暂停后换段仍热跳",
                 len([c for c in service.calls if c[0] == "jump"]) == jumps + 1,
                 str(service.calls),
             )
-            check(
-                "暂停后换段自动恢复",
+            check("暂停后换段自动恢复",
                 win._view.state == pw.CameraView.LOADING,
                 win._view.state,
             )
+            # 同段连点（点了没反应又点一下）0.35 秒内只认一次：反复热跳会把设备
+            # 那条会话打崩，真机上打出过 auth: failed code=3。
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            win._last_play_at = time.monotonic()
+            win._play(third)
+            pump(app, 0.3)
+            check("同段连点不会重复热跳",
+                len([c for c in service.calls if c[0] == "jump"]) == jumps,
+                str(service.calls))
             win._frame_watch.stop()
             service.playback_source = False
 
@@ -313,6 +344,15 @@ def main() -> int:
             check("出画面后收起重试", win._retry.isHidden())
             check("状态行回到片段时间", "–" in win._status.text(), win._status.text())
             win._view._state = pw.CameraView.ERROR
+            win._on_view_state(pw.CameraView.ERROR)
+            check(
+                "播过再断先自动救一次",
+                win._recover_tries == win._RECOVER_ATTEMPTS,
+                f"recover={win._recover_tries}",
+            )
+            win._frame_watch.stop()
+            win._recover_tries = win._RECOVER_ATTEMPTS  # 自动救的额度用完
+            win._open_tries = win._OPEN_ATTEMPTS        # 重铺源的额度也用完
             win._on_view_state(pw.CameraView.ERROR)
             check("报错也露重试", not win._retry.isHidden())
 

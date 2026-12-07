@@ -135,6 +135,8 @@ class PlaybackWindow(QWidget):
     _note = Signal(int, str)
     #: 后台取址回来：(token, rtsp 地址, 错误)
     _opened = Signal(int, str, str)
+    #: 后台热跳回来：(token, 是否受理)
+    _jumped = Signal(int, bool)
 
     #: 读一次索引最多试几次。远程中继的 UDP 握手和后面 MISS 的 32108 握手都会偶发
     #: 无响应（2026-12-02 真机：失败后手动点一次「重试」通常就过去了），所以这里
@@ -154,6 +156,18 @@ class PlaybackWindow(QWidget):
     #: ``_load_worker``），换完设备侧那条会话就被 MSG_CLOSE 放掉了，所以这里
     #: 只需要给 go2rtc 的流 DELETE 留一点点时间，不再需要原来的 1.5 秒。
     _SESSION_SETTLE = 0.4
+    #: 热跳请求的最长等待（秒）。给 3 秒而不是 ``_call`` 的 45 秒：producer 若
+    #: 卡在 ``read udp`` 上，jump 根本轮不到处理，等下去只是界面冻住
+    #: （2026-12-07 真机：主线程冻了 71 秒，期间界面完全没反应）。
+    _JUMP_TIMEOUT = 3.0
+    #: 热跳受理后多久判定"新段的画面真出来了"（秒）。**不能只看播放器状态**：
+    #: 热跳只换 producer，QMediaPlayer 里还压着上一段的帧，会先照常进 PLAYING，
+    #: 等缓冲放完才露出"其实没有新数据"。所以跳完盯着 position 有没有动。
+    _SWITCH_GRACE = 5.0
+    #: 一段里"播过又断"最多自动救几次。设备侧 ``read udp i/o timeout`` 会让画面
+    #: 冻住而音频继续，这时换条隧道重开通常就能接上；但一直救下去会反复打设备
+    #: （真机上打出过 ``auth: failed code=3``），所以只给一次，第二次交给人。
+    _RECOVER_ATTEMPTS = 1
 
     def __init__(
         self,
@@ -184,6 +198,18 @@ class PlaybackWindow(QWidget):
         self._open_tries = 0
         #: 这一轮有没有真的出过画面。区分"打不开"和"播着断了"：只有前者才自动重铺源
         self._played_ok = False
+        #: 热跳之后正在等**新段**的第一帧。这段时间播放器里的 PLAYING 是上一段
+        #: 残留的缓冲，不能当成"切成功了"（2026-12-07 真机踩到，见 ``_on_view_state``）
+        self._switch_pending = False
+        #: 热跳那一刻已经解码出来的帧数，用来判断新段是不是真有数据
+        #: （``position`` 不可靠：播放时钟在没有新帧时照样往前走）
+        self._switch_frames = 0
+        #: 热跳受理前的位置，受理后作为本段在时间轴上的基线
+        self._jump_base = 0
+        #: 这一段里"播过又断"已经自动救过几次（见 ``_RECOVER_ATTEMPTS``）
+        self._recover_tries = 0
+        #: 上一次点段的时刻，用来吞掉同段连点（点一下没反应又点一下）
+        self._last_play_at = 0.0
         #: 索引读完的时刻（``monotonic``）。见 ``_on_loaded``：设备侧会话还没释放
         self._loaded_at = 0.0
         #: 进度条能不能拖。新组件支持段内 offset 热跳；旧组件只能只读。
@@ -206,6 +232,7 @@ class PlaybackWindow(QWidget):
         self._loaded.connect(self._on_loaded)
         self._note.connect(self._on_note)
         self._opened.connect(self._on_opened)
+        self._jumped.connect(self._on_jumped)
 
         self.setWindowTitle(f"{self._name} · 录像回放")
         self.setMinimumSize(880, 540)
@@ -734,11 +761,24 @@ class PlaybackWindow(QWidget):
     def _play(self, seg: RecordSegment) -> None:
         if self._closing:
             return
+        # 同段连点（点了没反应又点一下）：0.35 秒内只认一次。反复热跳会把设备
+        # 那条会话打崩——真机上打出过 ``auth: failed code=3``，之后换隧道也救不回。
+        now = time.monotonic()
+        if (
+            self._current is not None
+            and seg.start == self._current.start
+            and seg.duration == self._current.duration
+            and now - self._last_play_at < 0.35
+        ):
+            return
+        self._last_play_at = now
         # 从占位提示切到真正的播放器（第一次选段时）
         self._stack.setCurrentWidget(self._view)
         self._current = seg
         self._open_tries = 0
+        self._recover_tries = 0
         self._played_ok = False
+        self._switch_pending = False
         self._reset_progress()
         self._retry.hide()
         self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒")
@@ -752,26 +792,20 @@ class PlaybackWindow(QWidget):
             self._view.state in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED)
             or service.is_playback(self._did)
         ):
-            base = self._view.position()
-            if service.jump_playback(self._did, seg.start, seg.duration):
-                self._seg_base = base
-                applog.log(
-                    "camera",
-                    f"回放换段 start={_hhmmss(seg.start)} jump=ok "
-                    f"state={self._view.state}",
-                )
-                # 点下去就擦掉上一段的画面，并**把暂停的播放器重新拉起来**：
-                # 热跳只换了 producer，QMediaPlayer 还停在 PAUSED 的话新帧不会
-                # 被消费；顺手收回 LOADING，避免播放键和"正在切换"叠在一起。
-                self._view.resume_after_switch("正在切换…")
-                # **别在这里置 ``_played_ok``**：热跳只是"换段请求被受理"，
-                # 画面还没出来。置了的话首帧看门狗超时后就不再自动重铺源了。
-                self._arm_watch(15000)
-                return
-            applog.log(
-                "camera",
-                f"回放换段 start={_hhmmss(seg.start)} jump=fail state={self._view.state}",
-            )
+            # **热跳必须去后台**：这是一个 HTTP 请求，producer 若卡在 ``read udp``
+            # 上，请求排在它后面根本轮不到处理。以前在主线程调、超时还是 45 秒，
+            # 真机上直接冻了 71 秒（2026-12-07）。现在后台发、3 秒判死。
+            self._token += 1
+            token = self._token
+            self._jump_base = self._view.position()
+            # 从这一刻起播放器的 PLAYING 都不作数——那多半是上一段的缓冲。
+            self._switch_pending = True
+            self._switch_frames = self._view.frames
+            self._arm_watch(int(self._SWITCH_GRACE * 1000))
+            threading.Thread(
+                target=self._jump_worker, args=(token, seg), daemon=True
+            ).start()
+            return
         # 热跳接不上（producer 真没了）才落回完整取流：先把画面停在加载态，
         # 否则播放器空态的播放键会留在那里，点了也没有对应的段。
         # 注意：这个判断要在 `show_progress` 之前做——它一调，状态就变成 LOADING 了。
@@ -797,6 +831,48 @@ class PlaybackWindow(QWidget):
         else:
             self._reopen(seg)
 
+    def _jump_worker(self, token: int, seg: RecordSegment) -> None:
+        """后台发一次热跳请求。主线程只等信号，不等 HTTP。"""
+        if self._closing or token != self._token:
+            return
+        try:
+            ok = camera_service().jump_playback(
+                self._did, seg.start, seg.duration, timeout=self._JUMP_TIMEOUT
+            )
+        except Exception:  # noqa: BLE001 - 线程里不能让异常无声消失
+            ok = False
+        self._jumped.emit(token, ok)
+
+    def _on_jumped(self, token: int, ok: bool) -> None:
+        """热跳结果回到主线程。失败就落回完整取流，别在死流上继续点。"""
+        if self._closing or token != self._token or self._current is None:
+            return
+        seg = self._current
+        if not ok:
+            # 受理都没成功：producer 大概已经没了（拨号挂了 / jump 排队超时），
+            # 落回 ``_reopen`` 换隧道重开——在死流上再点只会在同一个坑里转。
+            self._switch_pending = False
+            applog.log(
+                "camera",
+                f"回放换段 start={_hhmmss(seg.start)} jump=fail state={self._view.state}",
+            )
+            self._reopen(seg)
+            return
+        self._seg_base = self._jump_base
+        applog.log(
+            "camera",
+            f"回放换段 start={_hhmmss(seg.start)} jump=ok state={self._view.state}",
+        )
+        # 点下去就擦掉上一段的画面，并**把暂停的播放器重新拉起来**：
+        # 热跳只换了 producer，QMediaPlayer 还停在 PAUSED 的话新帧不会被消费；
+        # 顺手收回 LOADING，避免播放键和"正在切换"叠在一起。
+        self._view.resume_after_switch("正在切换…")
+        # **受理 ≠ 有画面**：继续盯帧数，由 ``_on_frame_timeout`` 判定
+        # "新段真的出帧了"，或者"5 秒一帧没多就换隧道重开"。
+        self._switch_pending = True
+        self._switch_frames = self._view.frames
+        self._arm_watch(int(self._SWITCH_GRACE * 1000))
+
     def _reopen(self, seg: RecordSegment, *, fresh: bool = False) -> None:
         """铺源 + 打开这一段（``_play`` 起播和起播重试都走这里）。
 
@@ -813,17 +889,20 @@ class PlaybackWindow(QWidget):
             target=self._open_worker, args=(token, seg, fresh), daemon=True
         ).start()
 
-    def _retry_open(self) -> None:
+    def _retry_open(self, *, force: bool = False) -> None:
         """起播失败后自动重来：**换隧道 + 重铺源**，不是在同一个死地址上重连。
 
         go2rtc 的 RTSP 在 DESCRIBE 里同步拨号，拨不通就回 404；而 relay 那条
         UDP 隧道是"握手成功、上游已断"的半死状态也能骗过 ``usable`` 检查的。
         所以每次重试先 ``reset_relay``，再让 ``open()`` 重新 PUT 一条回放源。
+
+        ``force``：这一次不受 ``_OPEN_ATTEMPTS`` 限制（给"播过又断"的自救用，
+        次数另由 ``_recover_tries`` 管）。
         """
         seg = self._current
         if self._closing or seg is None:
             return
-        if self._open_tries >= self._OPEN_ATTEMPTS:
+        if not force and self._open_tries >= self._OPEN_ATTEMPTS:
             self._give_up(seg)
             return
         self._open_tries += 1
@@ -848,6 +927,13 @@ class PlaybackWindow(QWidget):
     def _give_up(self, seg: RecordSegment) -> None:
         """自动重试用完了：说清原因（go2rtc 侧原话翻译过），并露出重试按钮。"""
         self._frame_watch.stop()
+        self._switch_pending = False
+        # 画面已经判死了，声音还在响只会让人以为"它还在播"（2026-12-07 真机：
+        # 画面冻在第 7 秒，音频又响了十几秒才自己报错）。
+        try:
+            self._view.silence_audio()
+        except RuntimeError:
+            pass
         reason = ""
         tail = ""
         try:
@@ -884,6 +970,27 @@ class PlaybackWindow(QWidget):
         """
         if self._closing or self._current is None:
             return
+        if self._switch_pending:
+            # 热跳到点：这 5 秒里有没有多出帧来？没多 = 跳转其实没换成
+            # （producer 已死，接口照样回 ok，但一帧都不来），换隧道重开。
+            self._switch_pending = False
+            gained = self._view.frames - self._switch_frames
+            if gained < 5:
+                applog.log(
+                    "camera",
+                    f"回放换段 start={_hhmmss(self._current.start)} "
+                    f"受理了但没画面（5 秒 {gained} 帧），改走重开",
+                )
+                self._retry_open()
+                return
+            # 真的出新帧了：这一段算播起来。后面再断走"播过又断"那条路。
+            self._played_ok = True
+            self._retry.hide()
+            seg = self._current
+            self._status.setText(
+                f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒"
+            )
+            return
         if self._view.state == CameraView.PLAYING:
             return
         # 从没出过画面：多半是 producer 的 Dial 挂在一条脏隧道上——go2rtc 在
@@ -907,6 +1014,15 @@ class PlaybackWindow(QWidget):
         if self._closing or self._current is None:
             return
         if state in (CameraView.PLAYING, CameraView.PAUSED):
+            if self._switch_pending:
+                # 热跳只换 producer，QMediaPlayer 里还压着上一段的帧，会先照常
+                # 进 PLAYING。这时候停看门狗、置 ``_played_ok``，就等于把"新段
+                # 到底有没有出来"这件事永远不查了——2026-12-07 真机就是这样：
+                # 画面冻在第 7 秒，之后再没人管，只能手点重试。
+                # 真出新帧（状态由 LOADING 转过来）才算数，否则继续等看门狗。
+                if self._view.frames - self._switch_frames <= 2:
+                    return
+                self._switch_pending = False
             self._frame_watch.stop()
             self._retry.hide()
             self._played_ok = True
@@ -916,10 +1032,33 @@ class PlaybackWindow(QWidget):
             )
         elif state == CameraView.ERROR:
             self._frame_watch.stop()
+            if self._switch_pending:
+                # 热跳没换成：直接换隧道重开，别先算一遍"从没出过画面"。
+                self._switch_pending = False
+                applog.log(
+                    "camera",
+                    f"回放换段 start={_hhmmss(self._current.start)} 出错，改走重开",
+                )
+                self._retry_open()
+                return
             # 从没出过画面 = 这一路根本没打开（多半是 go2rtc 拨号失败），
-            # 自动换隧道重铺源再试；已经播过再断是另一回事，交给用户点重试。
+            # 自动换隧道重铺源再试。
             if not self._played_ok and self._open_tries < self._OPEN_ATTEMPTS:
                 self._retry_open()
+                return
+            # 播过几秒又断（设备侧 ``read udp i/o timeout``：画面冻住、音频还在响）：
+            # 换条隧道通常就接上了。只救一次——反复救会反复打设备，真机上打出过
+            # ``auth: failed code=3``，那时连换隧道都救不回来。
+            if self._played_ok and self._recover_tries < self._RECOVER_ATTEMPTS:
+                self._recover_tries += 1
+                self._played_ok = False
+                self._open_tries = 0
+                applog.log(
+                    "camera",
+                    f"回放播着断了 start={_hhmmss(self._current.start)} "
+                    f"自动重开 {self._recover_tries}/{self._RECOVER_ATTEMPTS}",
+                )
+                self._retry_open(force=True)
                 return
             self._give_up(self._current)
 

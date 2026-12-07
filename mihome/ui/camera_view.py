@@ -1001,6 +1001,16 @@ class CameraView(QWidget):
         self._drop_side_audio()
         self._refresh_buttons()
 
+    def silence_audio(self) -> None:
+        """停掉旁路音频，但不动画面。
+
+        画面已经断了的时候声音还在响，会让人以为"它还在播"（2026-12-07 真机：
+        画面冻在第 7 秒，声音还继续了好一会儿）。只用在"这一路已经废了"的路径上
+        （``_give_up`` / 起播失败），正常切段不该调——切段时音频要跟着新段走。
+        """
+        self._drop_side_audio()
+        self._refresh_buttons()
+
     # -- 播放控制 --------------------------------------------------------
     def set_auto_reconnect(self, count: int) -> None:
         """首帧前允许自动重连几次（默认 1）。回放窗口传 0，见 ``_max_retries``。"""

@@ -560,21 +560,27 @@ class Go2rtcRuntime:
             resp.read()
             return int(resp.status)
 
-    def _call(self, method: str, path: str, **params: str) -> dict[str, Any]:
+    def _call(
+        self, method: str, path: str, *, _timeout: float = 45.0, **params: str
+    ) -> dict[str, Any]:
         """打一次任意 API，返回解析后的 JSON。
 
-        超时给 **45 秒**，比 Go 侧 ``Client.Records`` 自己那个 20 秒上限长：设备
+        超时默认 **45 秒**，比 Go 侧 ``Client.Records`` 自己那个 20 秒上限长：设备
         不回包时，先由 Go 报 ``miss: records timeout``，我们拿到的是"设备没响应"，
         而不是 urllib 的 ``timed out``——这两句话给用户的下一步动作完全不同。
         （2026-12-02 真机踩到：两边都是 20 秒，谁先到看运气，界面上只剩一句
         ``读录像索引失败：timed out``。）
+
+        ``_timeout`` 是给"会在 UI 线程上调"的接口用的（热跳、能力探测）：那些
+        请求一旦排在 producer 的 ``read udp`` 后面，等 45 秒就是整个界面冻住
+        （2026-12-07 真机踩到）。读索引这类后台请求才用默认值。
         """
         query = urllib.parse.urlencode(params)
         url = f"http://127.0.0.1:{self.api_port}/{path.lstrip('/')}"
         if query:
             url += "?" + query
         req = urllib.request.Request(url, method=method)
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with urllib.request.urlopen(req, timeout=_timeout) as resp:
             raw = resp.read()
         return json.loads(raw or b"{}")
 
@@ -650,7 +656,13 @@ class Go2rtcRuntime:
         return out
 
     def jump_playback(
-        self, did: str, start: int, duration: int, offset: int = 0
+        self,
+        did: str,
+        start: int,
+        duration: int,
+        offset: int = 0,
+        *,
+        timeout: float = 3.0,
     ) -> bool:
         """在当前回放 producer 上直接换段（热跳），不重连。
 
@@ -659,6 +671,10 @@ class Go2rtcRuntime:
 
         返回 False 表示没有在跑的回放 producer（或接口不可用），调用方应改走
         ``set_source(..., playback=...)`` 重新起流。实测换段 0.46–0.53 秒。
+
+        ``timeout`` 默认 **3 秒**（不是 ``_call`` 的 45）：换段是用户点一下就要
+        有反应的路径，而 producer 若卡在 ``read udp`` 上，请求排在它后面根本不会
+        被处理。等 45 秒等于界面冻住——宁可早点判定失败、换隧道重开。
         """
         try:
             body = self._call(
@@ -668,6 +684,7 @@ class Go2rtcRuntime:
                 start=str(int(start)),
                 duration=str(int(duration)),
                 offset=str(int(offset)),
+                _timeout=timeout,
             )
         except (urllib.error.URLError, OSError, TimeoutError, ValueError):
             return False
@@ -1663,7 +1680,13 @@ class CameraService:
         return rt.tail_log(lines)
 
     def jump_playback(
-        self, did: str, start: int, duration: int, offset: int = 0
+        self,
+        did: str,
+        start: int,
+        duration: int,
+        offset: int = 0,
+        *,
+        timeout: float = 3.0,
     ) -> bool:
         """在当前回放流上直接换段（热跳，实测 0.46–0.53 秒）。
 
@@ -1674,7 +1697,7 @@ class CameraService:
         rt = self._runtime
         if rt is None or not rt.running or not did:
             return False
-        return rt.jump_playback(did, start, duration, offset)
+        return rt.jump_playback(did, start, duration, offset, timeout=timeout)
 
     def seek_supported(self, did: str) -> bool:
         """当前取流组件支不支持回放段内 offset 跳转。"""

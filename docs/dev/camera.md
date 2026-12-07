@@ -954,6 +954,45 @@ relay 端口。relay 每次都从 32108 起找空位，关掉后几乎必然复�
 （回放每次现换票，多 0.7 秒；热跳不重拨，不影响换段速度）。改完需
 `scripts/build_go2rtc.py` 重新构建。
 
+**切段后播几秒冻住、整个窗口卡死（2026-12-07 真机，v0.2.1 发布后第一天）**。
+用户报"第一段正常，切第二段加载特别久，播几秒画面卡住、声音还在响，再过一会整个
+程序卡住"。日志把三件事同时摆了出来：
+
+```
+00:02:35  换段 jump=ok
+00:02:42  go2rtc: miss: read media: cs2: read udp ... i/o timeout
+00:04:26  回放打不开 ... played=True 原因=Demuxing failed
+00:04:26 → 00:05:37   camera.log 完整空白 71 秒（界面没有任何响应）
+00:05:41  go2rtc: [rtsp] error="miss: auth: {"result":"failed","code":3}"
+00:05:41  qt.log: Server returned 404 Not Found
+```
+
+- **热跳占着主线程等 HTTP**（"整个程序卡住"的唯一解释）。`jump_playback()`
+  走 `_call()`，默认超时 **45 秒**；`seek_supported()` 早就专门改成 1.2 秒并注明
+  "这段代码在 UI 线程上"，**`jump_playback` 漏了**。producer 卡在 `read udp` 时
+  jump 请求排在它后面不被处理，主线程就干等——那 71 秒空白就是这么来的。
+  → 热跳**移到后台线程**（`_jump_worker` / `_jumped` 信号），超时降到
+  **`_JUMP_TIMEOUT = 3.0` 秒**，超了就当没受理，落回 `_reopen` 换隧道重开。
+- **上一段的缓冲会被误当成"切成功了"**（"播几秒就冻住、再也救不回来"）。热跳只换
+  producer，`QMediaPlayer` 里还压着上一段的帧，会照常进 `PLAYING`；而
+  `_on_view_state` 一看到 `PLAYING` 就 `_frame_watch.stop()` + `_played_ok = True`。
+  等那几秒缓冲放完、设备不再回包，画面冻住，但看门狗已经停了、`_played_ok` 又是真，
+  `_on_frame_timeout` 的自动重铺源分支永远进不去，只能手点重试。
+  → 加 `_switch_pending`：热跳那一刻记下 `_view.frames`，**这期间 `PLAYING` 不作数**；
+  `_SWITCH_GRACE = 5` 秒后看帧数涨没涨（`position` 不可靠——播放时钟没有新帧也往前走），
+  少于 5 帧就判"受理了但没画面"，换隧道重开。`PLAYING` 状态要等帧数涨了才确认。
+- **"播过又断"完全不自救**。设备侧偶发 `read udp i/o timeout` 属于可恢复抖动，
+  但旧逻辑把"已经播过"当成"只能人工处理"。
+  → `_RECOVER_ATTEMPTS = 1`：一段里允许自动换隧道救**一次**（`_retry_open(force=True)`），
+  第二次才交给用户。只给一次是防止反复热跳打设备——日志里那个
+  `auth: failed code=3` 就是打崩之后的鉴权拒绝，那时连换隧道都救不回来。
+- **同段连点**（点了没反应又点一下）0.35 秒内只认一次，减少无谓的 jump。
+- **失败时停旁路音频**：`_give_up` 里调 `CameraView.silence_audio()`。画面已经判死，
+  声音还响会让人以为"它还在播"（真机上音频又响了十几秒）。
+- 回归：`verify_playback_window.py` 70 → **71 项**，新增"热跳不占主线程"
+  （`jump_playback` 故意 sleep 1 秒，断言 `_play` 返回 < 0.2 秒）、"同段连点不会重复
+  热跳"、"播过再断先自动救一次"。
+
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
 
 这台 `chuangmi.camera.069a01`（小米智能摄像机3 云台版）在米家 App 里能转，但
