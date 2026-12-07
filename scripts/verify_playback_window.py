@@ -388,14 +388,9 @@ def main() -> int:
                 win._view.muted is False,
                 str(win._view.muted),
             )
-            pump(app, 0.6)
-            check(
-                "止损真的换了隧道",
-                len([c for c in service.calls if c[0] == "reset_relay"]) == resets + 1,
-                str(service.calls),
-            )
-            check("止损完成标记隧道可用", win._tunnel_ready, str(win._tunnel_ready))
-            # 止损拆流会让播放器报错：那是预期的，不该弹重试、也不该自动重开。
+            # 止损拆流会让播放器报错（旧会话断开）：那是预期的，不该弹重试、
+            # 也不该自动重开。**要在预拉起来之前注入**——之后的 ERROR 属于预拉
+            # 那条会话，处理方式不一样（见下面"预拉会话断开"）。
             opens = len([c for c in service.calls if c[0] == "open"])
             win._retry.hide()
             win._on_view_state(pw.CameraView.ERROR)
@@ -406,40 +401,152 @@ def main() -> int:
                 and win._retry.isHidden(),
                 str(service.calls),
             )
-            # 点下一段：隧道早换好了，不能再 reset 一次（那正是 7.35 秒的来源）。
-            resets = len([c for c in service.calls if c[0] == "reset_relay"])
-            win._last_play_at = 0.0
-            played_before = len(played)
-            win._play(segs_now[1])
-            # 段尾止损的后台收尾（换隧道 + 等设备放会话）可能还没跑完：等它把源
-            # 铺上再断言，否则后面几条只是"还没轮到"，会假通过。
-            for _ in range(60):
-                pump(app, 0.1)
-                if len(played) > played_before:
-                    break
+            pump(app, 0.6)
             check(
-                "止损后点下一段真的铺上源",
-                len(played) > played_before,
-                str(played[-1:]),
+                "止损真的换了隧道",
+                len([c for c in service.calls if c[0] == "reset_relay"]) == resets + 1,
+                str(service.calls),
+            )
+            # **预拉下一段**：段尾之后换段只能换新会话，那 3 秒挪到这里先付掉
+            opens = [c for c in service.calls if c[0] == "open"]
+            check(
+                "段尾止损顺手预拉下一段",
+                any(c[1] == (segs_now[1].start, segs_now[1].duration) for c in opens),
+                str(opens[-3:]),
+            )
+            check("预拉的会话已经拉起", win._prefetching, str(win._prefetching))
+            check(
+                "刚落下源还不许热跳（等首帧）",
+                not win._prefetch_ok,
+                str(win._prefetch_ok),
+            )
+            # 模拟预拉那一路出首帧：心跳看到帧数变了才允许热跳。
+            win._view._frames += 3
+            win._tick_frames()
+            check("预拉出首帧后才允许热跳", win._prefetch_ok, str(win._prefetch_ok))
+            check(
+                "预拉时界面被占位页盖住",
+                win._stack.currentWidget() is win._placeholder,
+                str(win._stack.currentWidget()),
+            )
+            check(
+                "预拉不被当成用户在看的那一段",
+                win._current is segs_now[0],
+                str(win._current.start if win._current else None),
+            )
+            # 预拉那路会不停发 PLAYING / progress：这些事件不能去改"用户在看的那段"
+            # 的状态行与进度条，否则界面会显示下一段正在播、进度条自己跑。
+            status_before = win._status.text()
+            win._seg_base = 0
+            win._view.position = lambda: 5_000  # type: ignore[method-assign]
+            win._on_view_state(pw.CameraView.PLAYING)
+            win._on_progress(5_000, 60_000)
+            check(
+                "预拉的状态与进度不碰当前段",
+                win._status.text() == status_before and win._prog.value() == 0,
+                f"{win._status.text()!r} value={win._prog.value()}",
+            )
+            # 点下一段：预拉那条会话直接热跳，既不换隧道也不开新会话。
+            resets = len([c for c in service.calls if c[0] == "reset_relay"])
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            opened = len([c for c in service.calls if c[0] == "open"])
+            win._last_play_at = 0.0
+            win._play(segs_now[1])
+            pump(app, 0.6)
+            check(
+                "止损后点下一段走热跳",
+                len([c for c in service.calls if c[0] == "jump"]) == jumps + 1,
+                str(service.calls[-3:]),
             )
             check(
                 "止损后点下一段不再换隧道",
                 len([c for c in service.calls if c[0] == "reset_relay"]) == resets,
-                str(service.calls),
+                str(service.calls[-4:]),
             )
             check(
-                "止损后点下一段直接铺源",
-                len([c for c in service.calls if c[0] == "open"]) > opens,
-                str(service.calls),
+                "止损后点下一段不再开新会话",
+                len([c for c in service.calls if c[0] == "open"]) == opened,
+                str(service.calls[-4:]),
             )
-            # ``play()`` 会把开关重置成默认静音，重开之后必须接回来——这正是
-            # 2026-12-08 用户报的"段尾之后跳转又变禁音"。
+            check(
+                "热跳受理后画面切回播放器",
+                win._stack.currentWidget() is win._view,
+                str(win._stack.currentWidget()),
+            )
+            check(
+                "预拉用掉之后标记清掉",
+                not win._prefetch_ok and not win._prefetch_ttl.isActive(),
+                str(win._prefetch_ok),
+            )
+            # ``play()`` 会把开关重置成默认静音（预拉那次就是这么静下来的），
+            # 热跳接住之后必须按用户意愿接回来——这正是用户报的"又变禁音"。
             check(
                 "段尾后点下一段保住声音开关",
                 win._view.muted is False,
                 str(win._view.muted),
             )
             win._view._muted = True
+            # 预拉的三条边界：没人用要拆、铺源失败只当没预拉、预拉那段自己播完
+            # 不能当成"用户这一段播完了"（否则会反复触发止损、反复打设备）。
+            win._current = segs_now[0]
+            win._played_ok = True
+            win._prefetch_seg = segs_now[1]
+            win._on_prefetched(win._token, "rtsp://127.0.0.1:8554/cam_111", "")
+            check("预拉能直接铺源", win._prefetching, str(win._prefetching))
+            resets = len([c for c in service.calls if c[0] == "reset_relay"])
+            win._on_prefetch_expired()
+            pump(app, 0.5)
+            check(
+                "预拉没人用就拆掉",
+                not win._prefetching
+                and not win._prefetch_ok
+                and len([c for c in service.calls if c[0] == "reset_relay"]) == resets + 1,
+                str(service.calls[-3:]),
+            )
+            win._prefetch_seg = None
+            win._on_prefetched(win._token, "", "")
+            check("预拉失败不置就绪", not win._prefetching, str(win._prefetching))
+            # 预拉刚落源、还没出首帧就点：这时候发热跳会被吞（真机实测 5 秒 0 帧），
+            # 所以要等首帧再跳，而不是立刻发。
+            win._current = segs_now[0]
+            win._played_ok = True
+            win._prefetching = True
+            win._prefetch_ok = False
+            win._prefetch_seg = segs_now[2]
+            win._view._state = pw.CameraView.PLAYING
+            service.playback_source = True
+            win._seg_base = 0
+            win._view.position = lambda: 0  # type: ignore[method-assign]
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            win._last_play_at = 0.0
+            win._play(segs_now[2])
+            pump(app, 0.4)
+            check(
+                "预拉还没出帧就先不发热跳",
+                len([c for c in service.calls if c[0] == "jump"]) == jumps,
+                str(service.calls[-3:]),
+            )
+            win._view._frames += 3
+            win._tick_frames()
+            pump(app, 0.4)
+            check(
+                "预拉出帧之后才热跳",
+                len([c for c in service.calls if c[0] == "jump"]) == jumps + 1,
+                str(service.calls[-3:]),
+            )
+            win._prefetching = False
+            win._prefetch_ok = False
+            win._prefetch_seg = None
+            win._tail_prep = False
+            win._prefetch_seg = segs_now[1]
+            win._on_prefetched(win._token, "rtsp://127.0.0.1:8554/cam_111", "")
+            tail_before = win._tail_prep
+            win._on_finished()
+            check(
+                "预拉那段播完不触发止损",
+                not win._prefetch_ok and win._tail_prep == tail_before,
+                f"prefetch={win._prefetch_ok} tail={win._tail_prep}",
+            )
             feed()
             win._frame_watch.stop()
             service.playback_source = False

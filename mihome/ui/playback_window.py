@@ -139,6 +139,8 @@ class PlaybackWindow(QWidget):
     _jumped = Signal(int, bool)
     #: 段尾止损完成：隧道已换、设备已放掉旧会话（下面 ``_play`` 直接铺源就能开）
     _prepared = Signal(int)
+    #: 段尾止损顺手预拉的"下一段"会话建好了：(token, rtsp 地址, 错误)
+    _prefetched = Signal(int, str, str)
 
     #: 读一次索引最多试几次。远程中继的 UDP 握手和后面 MISS 的 32108 握手都会偶发
     #: 无响应（2026-12-02 真机：失败后手动点一次「重试」通常就过去了），所以这里
@@ -193,6 +195,11 @@ class PlaybackWindow(QWidget):
     #: ``position`` 照走。真机日志里正是这样：段播完了 `state=playing`，界面于是
     #: 继续走热跳 —— 而那条会话设备已经放弃了，热跳一律 0 帧。
     _STALL_SECONDS = 0.8
+    #: 段尾止损顺手预拉的"下一段"会话最多挂多久（秒）。用户一直不点就别再白占
+    #: 设备那条唯一的 MISS 会话（预拉期间手机米家也打不开这条回放）。
+    _PREFETCH_TTL = 90.0
+    #: 没选段时右侧占位页的文案（段尾止损会临时改成"这一段已播完"）。
+    _PLACEHOLDER_TEXT = "在左侧选择一段录像开始播放"
 
     def __init__(
         self,
@@ -247,6 +254,17 @@ class PlaybackWindow(QWidget):
         #: 止损已经把隧道换掉、设备也放掉旧会话了。``_play`` 用掉一次就清掉，
         #: 免得下一次起播误以为隧道是新的。
         self._tunnel_ready = False
+        #: 段尾止损顺手预拉"下一段"的目标段（见 ``_on_prefetched``）
+        self._prefetch_seg: RecordSegment | None = None
+        #: 预拉的会话已经落源、正在**占位页背后**播（用户看不见，但帧照涨）
+        self._prefetching = False
+        #: 预拉那一路**已经出首帧**了——只有这时才允许热跳。会话刚落源、还在等
+        #: IDR 的时候发 0x10D 会被吞（2026-12-08 真机：点了之后 5 秒 0 帧，
+        #: 落回兜底重开，反而比不预拉更慢）。
+        self._prefetch_ok = False
+        #: 用户在这一场观看里把声音打开了。``play()`` 每次都会把它重置成静音，
+        #: 所以换段（预拉、止损后重开）之前先记下来，换完再按它接回去。
+        self._sound_on = False
         #: 索引读完的时刻（``monotonic``）。见 ``_on_loaded``：设备侧会话还没释放
         self._loaded_at = 0.0
         #: 进度条能不能拖。新组件支持段内 offset 热跳；旧组件只能只读。
@@ -271,12 +289,17 @@ class PlaybackWindow(QWidget):
         self._frame_tick.setInterval(400)
         self._frame_tick.timeout.connect(self._tick_frames)
         self._frame_tick.start()
+        #: 预拉的会话一直没人用就拆掉（见 ``_PREFETCH_TTL``）
+        self._prefetch_ttl = QTimer(self)
+        self._prefetch_ttl.setSingleShot(True)
+        self._prefetch_ttl.timeout.connect(self._on_prefetch_expired)
         _OPEN.append(weakref.ref(self))
         self._loaded.connect(self._on_loaded)
         self._note.connect(self._on_note)
         self._opened.connect(self._on_opened)
         self._jumped.connect(self._on_jumped)
         self._prepared.connect(self._on_prepared)
+        self._prefetched.connect(self._on_prefetched)
 
         self.setWindowTitle(f"{self._name} · 录像回放")
         self.setMinimumSize(880, 540)
@@ -417,7 +440,7 @@ class PlaybackWindow(QWidget):
         self._view.state_changed.connect(self._on_view_state)
         # 没选时间段时右侧**不放播放器**：CameraView 的空态自带一个播放键，而这里
         # 没有"播哪一段"的上下文，点下去只会让加载圈空转（2026-12-02 用户报）。
-        self._placeholder = QLabel("在左侧选择一段录像开始播放", self)
+        self._placeholder = QLabel(self._PLACEHOLDER_TEXT, self)
         self._placeholder.setAlignment(Qt.AlignCenter)
         self._placeholder.setWordWrap(True)
         self._placeholder.setStyleSheet(
@@ -495,7 +518,8 @@ class PlaybackWindow(QWidget):
         return max(0, min(total, self._view.position() - self._seg_base))
 
     def _on_progress(self, _pos: int, _dur: int) -> None:
-        if self._closing:
+        if self._closing or self._prefetching:
+            # 预拉的是**下一段**：它的进度不属于用户刚看完的这一段，别去动进度条。
             return
         total = self._seg_total()
         if total <= 0:
@@ -816,8 +840,10 @@ class PlaybackWindow(QWidget):
         ):
             return
         self._last_play_at = now
-        # 从占位提示切到真正的播放器（第一次选段时）
-        self._stack.setCurrentWidget(self._view)
+        # 从占位提示切到真正的播放器（第一次选段时）。**预拉中先别切**：那会把
+        # 后台正在播的"下一段"露出来，热跳还没受理，用户会看到一段不相干的画面。
+        if not self._prefetching:
+            self._show_view()
         self._current = seg
         self._open_tries = 0
         self._recover_tries = 0
@@ -838,26 +864,22 @@ class PlaybackWindow(QWidget):
         # 报错也不进 STOPPED（RTSP 直播流没有 EOS），只是画面冻住。这时热跳接口照
         # 样回 ok，那条会话其实已经被设备放弃，一帧都不来 —— 2026-12-08 真机与探针
         # 都是这个结果（段尾后热跳 0 帧、段中热跳 6 秒 93 帧）。所以先看帧还动不动。
-        stalled = self._stalled()
+        # **预拉中的会话不算"停推"**：它就是为段尾之后准备的那条新会话，帧一直在涨
+        # （占位页盖着也照涨，见 ``_on_prefetched``），点击应当直接热跳。
+        stalled = self._stalled() and not self._prefetching
         if (
             not stalled
             and service.is_playback(self._did)
             and self._view.state
             in (CameraView.PLAYING, CameraView.LOADING, CameraView.PAUSED)
         ):
-            # **热跳必须去后台**：这是一个 HTTP 请求，producer 若卡在 ``read udp``
-            # 上，请求排在它后面根本轮不到处理。以前在主线程调、超时还是 45 秒，
-            # 真机上直接冻了 71 秒（2026-12-07）。现在后台发、3 秒判死。
-            self._token += 1
-            token = self._token
-            self._jump_base = self._view.position()
-            # 从这一刻起播放器的 PLAYING 都不作数——那多半是上一段的缓冲。
-            self._switch_pending = True
-            self._switch_frames = self._view.frames
-            self._arm_watch(int(self._SWITCH_GRACE * 1000))
-            threading.Thread(
-                target=self._jump_worker, args=(token, seg), daemon=True
-            ).start()
+            if self._prefetching and not self._prefetch_ok:
+                # 预拉的会话刚落源、还在等 IDR：这时候发热跳会被吞（2026-12-08
+                # 真机：点了 5 秒 0 帧，落回兜底重开，反而比不预拉更慢）。
+                # 等它出首帧再跳，一般只等 1–2 秒，而且那段时间本来也在"加载"。
+                self._await_prefetch(seg, 0)
+                return
+            self._jump_to(seg)
             return
         if stalled:
             # 上一段已经停推（多半是播到段尾）：热跳换不动，只能换一条新会话。
@@ -904,6 +926,29 @@ class PlaybackWindow(QWidget):
         else:
             self._reopen(seg)
 
+    def _jump_to(self, seg: RecordSegment) -> None:
+        """在正在跑的回放 producer 上原地换段（热跳）。"""
+        # **热跳必须去后台**：这是一个 HTTP 请求，producer 若卡在 ``read udp``
+        # 上，请求排在它后面根本轮不到处理。以前在主线程调、超时还是 45 秒，
+        # 真机上直接冻了 71 秒（2026-12-07）。现在后台发、3 秒判死。
+        self._token += 1
+        token = self._token
+        self._jump_base = self._view.position()
+        # 从这一刻起播放器的 PLAYING 都不作数——那多半是上一段的缓冲。
+        self._switch_pending = True
+        self._switch_frames = self._view.frames
+        self._arm_watch(int(self._SWITCH_GRACE * 1000))
+        threading.Thread(target=self._jump_worker, args=(token, seg), daemon=True).start()
+
+    def _await_prefetch(self, seg: RecordSegment, tries: int) -> None:
+        """等预拉那一路出首帧再热跳（最多 3 秒，出不来就硬跳，由兜底收场）。"""
+        if self._closing or self._current is None or self._current.start != seg.start:
+            return
+        if self._prefetch_ok or not self._prefetching or tries >= 30:
+            self._jump_to(seg)
+            return
+        QTimer.singleShot(100, lambda: self._await_prefetch(seg, tries + 1))
+
     def _jump_worker(self, token: int, seg: RecordSegment) -> None:
         """后台发一次热跳请求。主线程只等信号，不等 HTTP。"""
         if self._closing or token != self._token:
@@ -925,6 +970,9 @@ class PlaybackWindow(QWidget):
             # 受理都没成功：producer 大概已经没了（拨号挂了 / jump 排队超时），
             # 落回 ``_reopen`` 换隧道重开——在死流上再点只会在同一个坑里转。
             self._switch_pending = False
+            if self._prefetching:
+                # 预拉的那条会话没接住：连它一起扔掉，走"换隧道重开"。
+                self._clear_prefetch(release=True)
             applog.log(
                 "camera",
                 f"回放换段 start={_hhmmss(seg.start)} jump=fail state={self._view.state}",
@@ -933,6 +981,16 @@ class PlaybackWindow(QWidget):
             self._reopen(seg, fresh=True)
             return
         self._seg_base = self._jump_base
+        if self._prefetching:
+            # 预拉被接住了：把画面从占位页换回播放器，并把用户点开的声音接回来
+            # （预拉那次 ``play()`` 把开关重置成了静音，不是用户干的）。
+            self._prefetch_ttl.stop()
+            self._prefetching = False
+            self._prefetch_ok = False
+            self._prefetch_seg = None
+            self._show_view()
+            if self._sound_on:
+                self._view.set_muted(False)
         applog.log(
             "camera",
             f"回放换段 start={_hhmmss(seg.start)} jump=ok state={self._view.state}",
@@ -1049,6 +1107,9 @@ class PlaybackWindow(QWidget):
             self._last_frames = frames
             self._last_frame_at = time.monotonic()
             self._stall_ticks = 0
+            if self._prefetching:
+                # 预拉那一路出首帧了：从现在起允许热跳（见 ``_await_prefetch``）。
+                self._prefetch_ok = True
             return
         # 帧不动了：可能是段尾，也可能只是中继卡了一下。见 ``_on_segment_ended``。
         if (
@@ -1087,6 +1148,9 @@ class PlaybackWindow(QWidget):
         """
         if self._closing or self._tail_prep or self._current is None:
             return
+        if self._prefetching:
+            # 预拉的那条在播"下一段"，它的帧不动跟本段无关。
+            return
         if not self._played_ok:
             return
         if self._view.state != CameraView.PLAYING:
@@ -1104,6 +1168,13 @@ class PlaybackWindow(QWidget):
         self._stall_ticks = 0
         self._frame_watch.stop()
         seg = self._current
+        # 用户是不是开着声音：下面要销毁播放器（``play()`` 会把开关重置成静音），
+        # 这份意愿得替他记着，等他点下一段时接回来。
+        self._sound_on = not self._view.muted
+        # 顺手把"下一段"定为预拉目标：段尾之后换段只能换新会话，而新会话的钱
+        # （open 1.1 s + 首帧 2.2 s）现在能提前付掉——2026-12-08 真机实测，
+        # 段尾后**新建的**会话上热跳照样有效（受理 1 ms、出帧 0.12–0.50 s）。
+        self._prefetch_seg = self._next_segment(seg)
         # **必须先停播放器再拆会话**（2026-12-08 实测）：播放器还连着那条 RTSP 时
         # 就 ``reset_relay``，新 producer 拨上去会 ``read media: i/o timeout``——
         # 设备把"旧连接还在"当成"还有一条在推"，一帧都不给。先 stop 再拆、等设备
@@ -1126,7 +1197,7 @@ class PlaybackWindow(QWidget):
         threading.Thread(target=self._prep_tunnel_worker, daemon=True).start()
 
     def _prep_tunnel_worker(self) -> None:
-        """后台把重开要付的成本先付掉：换隧道 + 等设备放掉旧会话。"""
+        """后台把重开要付的成本先付掉：换隧道 + 等设备放掉旧会话 + **预拉下一段**。"""
         service = camera_service()
         t0 = time.monotonic()
         # 主线程刚 ``stop()`` 掉播放器：给 RTSP 的 TEARDOWN 一点时间走到 go2rtc，
@@ -1141,13 +1212,107 @@ class PlaybackWindow(QWidget):
         time.sleep(self._RELEASE_WAIT)
         if self._closing:
             return
-        applog.log("camera", f"回放段尾止损 完成 用时={time.monotonic() - t0:.1f}s")
+        token = self._token
+        target = self._prefetch_seg
+        if target is not None:
+            # 预拉失败也只当没预拉：隧道已经换好了，用户点击时按原路铺源，
+            # 顶多回到改之前的速度，不会更糟。
+            try:
+                url = service.open(
+                    self._client,
+                    self._node,
+                    playback=(target.start, target.duration),
+                    guard=lambda: not self._closing and token == self._token,
+                )
+            except Exception as exc:  # noqa: BLE001 - 预拉是锦上添花，不许它坏事
+                applog.log(
+                    "camera",
+                    f"回放预拉下一段 失败 start={_hhmmss(target.start)} "
+                    f"{type(exc).__name__}: {exc}",
+                )
+                self._prefetch_seg = None
+            else:
+                applog.log(
+                    "camera",
+                    f"回放段尾止损 完成 用时={time.monotonic() - t0:.1f}s"
+                    f"（已预拉下一段 {_hhmmss(target.start)}）",
+                )
+                self._prefetched.emit(token, url, "")
+        else:
+            applog.log("camera", f"回放段尾止损 完成 用时={time.monotonic() - t0:.1f}s")
         self._prepared.emit(0)
+
+    def _next_segment(self, seg: RecordSegment) -> RecordSegment | None:
+        """列表里排在 ``seg`` 之后的那一段（这段是最后一段就不预拉）。"""
+        later = [s for s in self._records if s.start > seg.start]
+        if not later:
+            return None
+        return min(later, key=lambda s: s.start)
+
+    def _on_prefetched(self, token: int, url: str, error: str) -> None:
+        """预拉的会话建好了：铺源、**盖住**、让它在占位页背后先跑起来。
+
+        为什么值得多付这 3 秒：段尾之后那条 MISS 会话在设备侧已经废了，换段只能
+        换新会话；新会话的钱全压在用户点击之后就是 3.4 秒。现在提前付掉，点击只
+        剩一次热跳（真机实测 0.12–0.50 s）。
+
+        **必须盖住**：预拉就是在播"下一段"，不盖住用户会看到画面自己换了。遮住
+        不影响出帧——2026-12-08 探针实测：占位页挡住播放器后 3 秒仍涨 45 帧，
+        与显示状态完全一致；遮住状态下热跳 0.19 s 出帧。帧号照涨 ``_stalled()``
+        才不会误判"设备停推"。
+        """
+        if self._closing or self._current is None:
+            return
+        if not url or token != self._token:
+            # 迟到 / 用户已经在别处重开了：这条预拉没用，交回去让 _play 兜底。
+            return
+        self._prefetching = True
+        self._prefetch_ok = False
+        self._tunnel_ready = True
+        self._tail_prep = False
+        self._placeholder.setText("这一段已播完 · 选下一段继续")
+        self._stack.setCurrentWidget(self._placeholder)
+        # ``play()`` 会把静音重置回默认——预拉本来就不该出声。
+        self._view.play(url)
+        self._prefetch_ttl.start(int(self._PREFETCH_TTL * 1000))
 
     def _on_prepared(self, _token: int) -> None:
         if self._closing:
             return
         self._tunnel_ready = True
+
+    def _clear_prefetch(self, *, release: bool = False) -> None:
+        """忘掉这次预拉。``release`` = 连播放器一起销毁（这条会话不再用了）。"""
+        self._prefetch_ttl.stop()
+        self._prefetching = False
+        self._prefetch_ok = False
+        self._prefetch_seg = None
+        if release:
+            try:
+                self._view.release_player()
+            except RuntimeError:
+                pass
+
+    def _on_prefetch_expired(self) -> None:
+        """预拉的会话一直没人用：拆掉，别白占设备那条唯一的会话。"""
+        if self._closing or not self._prefetching:
+            return
+        applog.log("camera", "回放预拉下一段 超时拆除（用户没再点）")
+        self._clear_prefetch(release=True)
+        self._tunnel_ready = False
+        if self._did:
+            threading.Thread(target=self._drop_prefetch_stream, daemon=True).start()
+
+    def _drop_prefetch_stream(self) -> None:
+        try:
+            camera_service().reset_relay(self._did)
+        except Exception:  # noqa: BLE001 - 清理失败不该再抛一次
+            pass
+
+    def _show_view(self) -> None:
+        """把占位页换回播放器（预拉时它被盖着）。"""
+        self._placeholder.setText(self._PLACEHOLDER_TEXT)
+        self._stack.setCurrentWidget(self._view)
 
     def _await_tunnel(self, seg: RecordSegment, tries: int) -> None:
         """止损还在收尾就先等（最多 3 秒），等到了再铺源——用户点得太快才走这里。"""
@@ -1217,6 +1382,14 @@ class PlaybackWindow(QWidget):
     def _on_view_state(self, state: str) -> None:
         """播放器状态跟着走：状态行不能停在"正在打开…"（真机上会一直挂着）。"""
         if self._closing or self._current is None:
+            return
+        if self._prefetching:
+            # 预拉的那条会话在**占位页背后**播：它的状态不属于"用户正在看的这一段"。
+            # 真出错就丢掉预拉，用户点击时按原路重开（顶多回到旧速度，不会更糟）。
+            if state == CameraView.ERROR:
+                applog.log("camera", "回放预拉会话断开")
+                self._clear_prefetch(release=False)
+                self._tunnel_ready = False
             return
         if state in (CameraView.PLAYING, CameraView.PAUSED):
             if self._switch_pending:
@@ -1349,9 +1522,16 @@ class PlaybackWindow(QWidget):
         # ``camera_view.play`` 的注释），所以换段（段尾止损后重开、换隧道重试）
         # 之后得接回来。2026-12-08 用户反馈：段中热跳保住了，段尾之后点下一段
         # 却又变回禁音——热跳不经过 ``play()``，段尾后重开经过，差别就在这里。
-        sound_on = not self._view.muted
+        if not self._prefetching and not self._tail_prep:
+            # 只在"播放器还记着用户的选择"时读：预拉 / 止损之后 ``play()`` 已经把它
+            # 重置成静音了，那时读到的不是用户意愿（``_sound_on`` 早就存下来了）。
+            self._sound_on = not self._view.muted
+        if self._prefetching:
+            # 换段正式开走新会话：预拉那条会话不会再被用到，标记清掉。
+            self._clear_prefetch(release=False)
+        self._show_view()
         self._view.play(url)
-        if sound_on:
+        if self._sound_on:
             # 此刻状态是 LOADING，``set_muted(False)`` 不会去建旁路（没到能出声
             # 的时候）；首帧到达时 ``CameraView._on_frame`` 会按需把旁路补上。
             self._view.set_muted(False)
@@ -1378,6 +1558,11 @@ class PlaybackWindow(QWidget):
         """段尾（设备按 autoswitchtolive=0 停推）——不自动播下一段。"""
         if self._closing:
             return
+        if self._prefetching:
+            # 预拉的那一段自己播完了（短段）。它不是用户在看的那一段：丢掉预拉，
+            # 保持"这一段已播完"的提示，用户点哪段就走哪条路。
+            self._clear_prefetch(release=False)
+            return
         self._frame_watch.stop()
         seg = self._current
         if seg is not None:
@@ -1401,6 +1586,7 @@ class PlaybackWindow(QWidget):
         self._load_token += 1
         self._frame_watch.stop()
         self._frame_tick.stop()
+        self._prefetch_ttl.stop()
         try:
             self._view.stop()
             self._view.release_player()
