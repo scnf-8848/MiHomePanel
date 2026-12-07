@@ -161,6 +161,9 @@ def main() -> int:
 
         def fake_play(url: str) -> None:
             played.append(url)
+            # 真 ``play()`` 会把声音开关**重置成默认静音**（``camera_view._MUTED_DEFAULT``）：
+            # 这里必须照抄，否则"换段之后开关还在不在"根本测不出来。
+            win._view._muted = True
             # 假播放器不会真的换状态；手动置成"在播"，第二段才会走热跳分支
             win._view._state = pw.CameraView.PLAYING
 
@@ -173,6 +176,9 @@ def main() -> int:
             """模拟"设备还在推"：真机由 ``_tick_frames`` 做这件事。"""
             win._last_frame_at = time.monotonic()
             win._last_frames = win._view.frames
+
+        # 声音默认静音，而且**不跨窗口继承**：上一场开着声音，新开一场也不该自己响。
+        check("新开窗口默认静音", win._view.muted is True, str(win._view.muted))
 
         # 列表提示必须在**左侧列表区**，不能跑到右侧状态行（2026-12-03 用户要求）。
         # 此刻事件循环还没转过，后台线程即使读完了，`_loaded` 也还是排队状态。
@@ -314,6 +320,20 @@ def main() -> int:
                 win._view.state == pw.CameraView.LOADING,
                 win._view.state,
             )
+            # 声音开关在段中换段本来就保住（热跳不经过 ``play()``）——立一条基线，
+            # 免得以后改写法把它一起弄丢（2026-12-08 用户反馈前后两半不一致）。
+            win._view._muted = False
+            jumps = len([c for c in service.calls if c[0] == "jump"])
+            win._last_play_at = 0.0
+            win._play(third)
+            pump(app, 0.3)
+            check(
+                "段中热跳保住声音开关",
+                len([c for c in service.calls if c[0] == "jump"]) == jumps + 1
+                and win._view.muted is False,
+                f"jumps={len([c for c in service.calls if c[0] == 'jump'])} muted={win._view.muted}",
+            )
+            win._view._muted = True
             # 同段连点（点了没反应又点一下）0.35 秒内只认一次：反复热跳会把设备
             # 那条会话打崩，真机上打出过 auth: failed code=3。
             jumps = len([c for c in service.calls if c[0] == "jump"])
@@ -359,8 +379,15 @@ def main() -> int:
             service.playback_source = True
             win._view.position = lambda: 60_000  # type: ignore[method-assign]
             resets = len([c for c in service.calls if c[0] == "reset_relay"])
+            # 用户在段尾之前已经把声音打开了：开关不能因为"这一段播完"被拨回去
+            win._view._muted = False
             win._on_segment_ended()
             check("段尾止损自己开一轮", win._tail_prep, str(win._tail_prep))
+            check(
+                "止损拆播放器不动声音开关",
+                win._view.muted is False,
+                str(win._view.muted),
+            )
             pump(app, 0.6)
             check(
                 "止损真的换了隧道",
@@ -382,8 +409,19 @@ def main() -> int:
             # 点下一段：隧道早换好了，不能再 reset 一次（那正是 7.35 秒的来源）。
             resets = len([c for c in service.calls if c[0] == "reset_relay"])
             win._last_play_at = 0.0
+            played_before = len(played)
             win._play(segs_now[1])
-            pump(app, 0.5)
+            # 段尾止损的后台收尾（换隧道 + 等设备放会话）可能还没跑完：等它把源
+            # 铺上再断言，否则后面几条只是"还没轮到"，会假通过。
+            for _ in range(60):
+                pump(app, 0.1)
+                if len(played) > played_before:
+                    break
+            check(
+                "止损后点下一段真的铺上源",
+                len(played) > played_before,
+                str(played[-1:]),
+            )
             check(
                 "止损后点下一段不再换隧道",
                 len([c for c in service.calls if c[0] == "reset_relay"]) == resets,
@@ -394,6 +432,14 @@ def main() -> int:
                 len([c for c in service.calls if c[0] == "open"]) > opens,
                 str(service.calls),
             )
+            # ``play()`` 会把开关重置成默认静音，重开之后必须接回来——这正是
+            # 2026-12-08 用户报的"段尾之后跳转又变禁音"。
+            check(
+                "段尾后点下一段保住声音开关",
+                win._view.muted is False,
+                str(win._view.muted),
+            )
+            win._view._muted = True
             feed()
             win._frame_watch.stop()
             service.playback_source = False

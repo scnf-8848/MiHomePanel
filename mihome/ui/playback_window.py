@@ -1344,7 +1344,17 @@ class PlaybackWindow(QWidget):
             self._status.setText(f"打开失败：{error}")
             self._retry.show()
             return
+        # 声音开关要跨换段保持：用户在这一场里点开了声音，就一直开着。
+        # ``play()`` 每次都会把开关重置成默认静音（``_MUTED_DEFAULT``，见
+        # ``camera_view.play`` 的注释），所以换段（段尾止损后重开、换隧道重试）
+        # 之后得接回来。2026-12-08 用户反馈：段中热跳保住了，段尾之后点下一段
+        # 却又变回禁音——热跳不经过 ``play()``，段尾后重开经过，差别就在这里。
+        sound_on = not self._view.muted
         self._view.play(url)
+        if sound_on:
+            # 此刻状态是 LOADING，``set_muted(False)`` 不会去建旁路（没到能出声
+            # 的时候）；首帧到达时 ``CameraView._on_frame`` 会按需把旁路补上。
+            self._view.set_muted(False)
         # 新会话已经起来了，止损那一轮到此为止（后面若再播到段尾会重新开一轮）
         self._tail_prep = False
         self._tunnel_ready = False
