@@ -995,7 +995,8 @@ relay 端口。relay 每次都从 32108 起找空位，关掉后几乎必然复�
 - 回归：`verify_playback_window.py` 70 → **71 项**，新增"热跳不占主线程"
   （`jump_playback` 故意 sleep 1 秒，断言 `_play` 返回 < 0.2 秒）、"同段连点不会重复
   热跳"、"播过再断先自动救一次"。2026-12-08 又加两条："段尾后不再热跳"、
-  "段尾后换新会话（reset + open）"，共 **73 项**。
+  "段尾后换新会话（reset + open）"；当晚再加 5 条段尾止损（自己开一轮、真的换了
+  隧道、完成标记、止损中报错不重开、点下一段不再换隧道），共 **79 项**。
 
 #### 段尾之后不能再热跳：换段必须先让设备放掉会话（2026-12-08）
 
@@ -1040,6 +1041,84 @@ gap=0.3 + 等 1.5 s + 播放器还在重连   → 0 帧，state=error
 端到端（走真实 `PlaybackWindow`，`scripts/out/probe_ui_switch.py`，只读）：
 点段 → 下发播放地址 **3.5 s** → 出 20 帧 **7.4 s**。比热跳（0.5 s）慢，但这是
 "段尾之后"唯一走得通的路；没修复之前是永久转圈。
+
+#### 段尾止损：把这 7.4 秒里"白等的那段"挪到点击之前（2026-12-08 晚）
+
+7.4 秒能出画了，但用户还是嫌慢，问能不能照 mijia-desktop 重写。复核顺序与结论：
+
+**第一问：段尾后能不能让 producer 不死，继续用热跳？——不能，设备已经不收命令了。**
+
+改 go2rtc 的 `miss.Producer.Start()`，把读超时当"暂时没数据"（`continue`，回放模式
+无限等），编出临时 exe 跑 `scripts/out/probe_seg_tail_keepalive.py`：
+
+```
+段尾后立即热跳          受理=True 1ms  → 10 秒 0 帧
+段尾后静置 15 秒再热跳   受理=True 1ms  → 10 秒 0 帧
+go2rtc 日志：write udp [::]:54894->127.0.0.1:32108: i/o timeout
+```
+
+producer 确实活着、jump 也确实进了 channel，但 `0x10D` **写不出去**——段尾停推之后
+那条 MISS 通道已经废了。所以"段尾后热跳 0 帧"从来不是 producer 死得早，是设备侧
+不再接命令。**go2rtc 侧不需要改**（改完反而会让 `jump=ok` 白等），临时树已挪到
+`build/_archive-g2r-tail-20261208/`。
+
+**第二问：新会话本身多快？——3 秒级，7.4 秒里一半是我们自己压在点击之后的。**
+
+`scripts/out/probe_seg_tail_cooldown.py`（同一台 069a01，段尾后换新会话）：
+
+```
+段尾后冷却 2 s → open 1.07 s → 首帧 2.46 s   ✅
+```
+
+而产品路径的顺序是：**用户点了下一段** → `reset_relay`（删流 + `_DROP_GAP` + 关
+socket + 重开隧道）→ `_RELEASE_WAIT` 2.0 s → 才 `open`。这一整段全在用户的等待里。
+
+**改法：把止损放在"心跳发现停推"那一刻**（`_on_segment_ended`），三件事在后台做：
+
+1. `silence_audio()` + **`release_player()`**——不是 `show_progress()`；
+2. 等 0.2 s 让 RTSP 的 TEARDOWN 走到 go2rtc；
+3. `reset_relay()` → `_RELEASE_WAIT` 2.0 s → 置 `_tunnel_ready`。
+
+用户点下一段时 `_play` 直接 `_reopen(seg, fresh=False)`，省掉 2.3 s 的拆 + 等。
+
+**三条保护，一个都不能少**（否则会把用户正在看的这一段掐掉）：
+
+- **必须同时接近段尾**：`_elapsed() >= total - 3000`。中继卡 2 秒也会让帧停住，
+  只看帧会被误判；
+- **只在这一段处于 PLAYING 时触发**：暂停 / 起播中都不算段尾；
+- **连续 3 拍心跳**（约 1.2 s）才动手，单次 0.8 s 太敏感。
+
+`_tail_prep` 期间播放器报的错一律忽略（那是拆流引起的，不是这一段坏了），
+`_play` 若在止损收尾中会 `_await_tunnel` 等它（上限 3 s）。
+
+**第三个坑：销毁播放器，不是停掉它。** 只提前 reset 与等待、仍复用同一个
+`QMediaPlayer` 实例时，实测反而 **18.5 秒**——`open` 只花 1.1 s，剩下 17 s 全卡在
+新源 SETUP 反复协商上（内部还留着旧 RTSP 会话的装配状态）。改成 `release_player()`
+（销毁重建）后 **3.4 秒**。
+
+端到端实测（`scripts/out/probe_seg_tail_prep.py`，真实 `PlaybackWindow`，三轮）：
+
+| 轮次 | 止损完成（后台） | `open` | **点下一段 → 首帧** |
+|---|---|---|---|
+| 1 | 2.3 s | 1.26 s | **3.42 s** |
+| 2 | 2.5 s | 1.26 s | **3.40 s** |
+| 3 | 2.4 s | 1.07 s | **3.56 s** |
+
+剩下的 3.4 秒里，`open` 约 1.2 s（relay join + 换票命中 + 拨号），首帧约 2.1 s
+（RTSP DESCRIBE / SETUP、解码器初始化、等 IDR）。这一段属于 Qt `QMediaPlayer` +
+本地 RTSP 这条链路的固有成本，与"协议快不快"无关；再往下压只能换播放栈（见
+`docs/reference/mijia-desktop-video.md` §4.2 的结论，仍然不做）。
+
+**顺手改了显示**：段尾止损会把画面切到"这一段已播完 · 选下一段继续"，不再让冻住的
+最后一帧配着"正在播放"的状态行（用户此前就是看着它以为程序卡了）。
+
+**探针口径**（写这类探针必须照抄产品条件，这一轮又踩了一次）：
+
+- 想测"点按钮 → 出画"，必须用真的 `PlaybackWindow`（`probe_seg_tail_prep.py`）；
+  只用 `CameraView` 会漏掉 `_SESSION_SETTLE`、`reset_relay` 与隧道就绪这些步骤；
+- 想测"冷却多久"，必须让这一段**自然播完**（`probe_seg_tail_cooldown.py` 选 5–20 s
+  的短段）。用 `offset` 硬推到段尾会骗不过 `_elapsed()` 的保护条件，止损根本不触发。
+
 
 **读索引也吃到同一个修复**：`detach` 之后立刻读同样会撞上"MSG_CLOSE 没发出去"，
 那正是日志里"第 1/3 次失败 用时=46.0s"的来源。现在 `detach` 也留 `_DROP_GAP`；

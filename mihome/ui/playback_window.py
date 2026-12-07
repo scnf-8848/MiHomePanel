@@ -137,6 +137,8 @@ class PlaybackWindow(QWidget):
     _opened = Signal(int, str, str)
     #: 后台热跳回来：(token, 是否受理)
     _jumped = Signal(int, bool)
+    #: 段尾止损完成：隧道已换、设备已放掉旧会话（下面 ``_play`` 直接铺源就能开）
+    _prepared = Signal(int)
 
     #: 读一次索引最多试几次。远程中继的 UDP 握手和后面 MISS 的 32108 握手都会偶发
     #: 无响应（2026-12-02 真机：失败后手动点一次「重试」通常就过去了），所以这里
@@ -237,6 +239,14 @@ class PlaybackWindow(QWidget):
         #: 这是判断"还能不能热跳"的唯一可靠依据（见 ``_STALL_SECONDS``）。
         self._last_frame_at = time.monotonic()
         self._last_frames = 0
+        #: 段尾止损：已经在后台拆旧会话 / 隧道换好了（见 ``_on_segment_ended``）
+        self._tail_prep = False
+        #: 连续多少次心跳（400 ms 一次）都没新帧。只看一次太敏感：远程中继偶发
+        #: 卡顿 1 秒就拆会话，会把正在看的这一段掐掉。
+        self._stall_ticks = 0
+        #: 止损已经把隧道换掉、设备也放掉旧会话了。``_play`` 用掉一次就清掉，
+        #: 免得下一次起播误以为隧道是新的。
+        self._tunnel_ready = False
         #: 索引读完的时刻（``monotonic``）。见 ``_on_loaded``：设备侧会话还没释放
         self._loaded_at = 0.0
         #: 进度条能不能拖。新组件支持段内 offset 热跳；旧组件只能只读。
@@ -266,6 +276,7 @@ class PlaybackWindow(QWidget):
         self._note.connect(self._on_note)
         self._opened.connect(self._on_opened)
         self._jumped.connect(self._on_jumped)
+        self._prepared.connect(self._on_prepared)
 
         self.setWindowTitle(f"{self._name} · 录像回放")
         self.setMinimumSize(880, 540)
@@ -812,6 +823,9 @@ class PlaybackWindow(QWidget):
         self._recover_tries = 0
         self._played_ok = False
         self._switch_pending = False
+        self._stall_ticks = 0
+        # 注意：``_tail_prep`` / ``_tunnel_ready`` 不在这里清——段尾止损刚做完的
+        # 那条隧道正是这一段要用的（见下面的 stalled 分支）；清掉就白付了。
         self._reset_progress()
         self._retry.hide()
         self._status.setText(f"{_hhmmss(seg.start)} – {_hhmmss(seg.end)} · {seg.duration} 秒")
@@ -856,7 +870,14 @@ class PlaybackWindow(QWidget):
             )
             self._view.silence_audio()
             self._view.show_progress("正在切换…")
-            self._reopen(seg, fresh=True)
+            # 段尾止损通常早就把隧道换好了（见 ``_on_segment_ended``），这里直接
+            # 铺源；还在收尾就等它，别让用户点击和后台拆会话撞在一起。
+            if self._tail_prep and not self._tunnel_ready:
+                self._await_tunnel(seg, 0)
+                return
+            ready = self._tunnel_ready
+            self._tunnel_ready = False
+            self._reopen(seg, fresh=not ready)
             return
         # 热跳接不上（producer 真没了）才落回完整取流：先把画面停在加载态，
         # 否则播放器空态的播放键会留在那里，点了也没有对应的段。
@@ -1027,10 +1048,117 @@ class PlaybackWindow(QWidget):
         if frames != self._last_frames:
             self._last_frames = frames
             self._last_frame_at = time.monotonic()
+            self._stall_ticks = 0
+            return
+        # 帧不动了：可能是段尾，也可能只是中继卡了一下。见 ``_on_segment_ended``。
+        if (
+            self._closing
+            or not self._played_ok
+            or self._tail_prep
+            or self._switch_pending
+            or self._view.state != CameraView.PLAYING
+        ):
+            return
+        if time.monotonic() - self._last_frame_at < self._STALL_SECONDS:
+            return
+        self._stall_ticks += 1
+        if self._stall_ticks >= 3:
+            self._on_segment_ended()
 
     def _stalled(self) -> bool:
         """设备是不是已经停推（段尾/断流）。见 ``_STALL_SECONDS``。"""
+        if self._switch_pending:
+            # 热跳刚受理、新段还没出帧：这段时间本来就没帧，不算"停推"。
+            return False
         return (time.monotonic() - self._last_frame_at) > self._STALL_SECONDS
+
+    # -- 段尾止损 --------------------------------------------------------
+    def _on_segment_ended(self) -> None:
+        """这段播完了（设备按 duration 停推）：趁用户还没点下一段，先把重开成本付掉。
+
+        RTSP 直播流没有 EOS，段尾之后播放器不报错也不进 STOPPED，只是画面冻住。
+        而"换一段"在这之后**只能换新会话**：段尾那条 MISS 通道已经废了，0x10D 发
+        出去就是 ``write udp i/o timeout``（2026-12-08 实测，producer 保活也救不了，
+        一帧都不来）。新会话本身只要 3 秒级（open 1.09 s + 首帧 2.07 s），产品路径
+        却是 7.35 s——差在 ``reset_relay`` + 等设备放掉旧会话全压在了点击之后。
+
+        这里把它挪到"检测到停推"的那一刻：用户还在看冻住的最后一帧，后台已经把
+        该拆的拆了、该等的等完了；点下一段时 ``_play`` 直接铺源就能开。
+        """
+        if self._closing or self._tail_prep or self._current is None:
+            return
+        if not self._played_ok:
+            return
+        if self._view.state != CameraView.PLAYING:
+            return  # 暂停 / 起播中都不算段尾
+        if not camera_service().is_playback(self._did):
+            return
+        # 再确认一次"是不是真的到了段尾"：中继卡 2 秒也会让帧停住，那时拆会话
+        # 等于把用户正在看的这一段掐掉。position 在无新帧时仍往前走，所以拿它
+        # 当"播到哪儿"的旁证足够用。
+        total = self._seg_total()
+        if total > 0 and self._elapsed() < total - 3000:
+            self._stall_ticks = 0
+            return
+        self._tail_prep = True
+        self._stall_ticks = 0
+        self._frame_watch.stop()
+        seg = self._current
+        # **必须先停播放器再拆会话**（2026-12-08 实测）：播放器还连着那条 RTSP 时
+        # 就 ``reset_relay``，新 producer 拨上去会 ``read media: i/o timeout``——
+        # 设备把"旧连接还在"当成"还有一条在推"，一帧都不给。先 stop 再拆、等设备
+        # 收尾（探针：冷却 2 秒就能开新会话，open 1.07 s + 首帧 2.46 s）。
+        try:
+            self._view.silence_audio()
+            # 复用同一个 QMediaPlayer 实例的话，它内部还留着旧 RTSP 会话的装配
+            # 状态，新源 SETUP 要反复协商——2026-12-08 实测：open 只用 1.1 秒，
+            # 首帧却等了 17 秒；换成销毁重建后 2.46 秒。
+            self._view.release_player()
+            self._view.show_progress("这一段已播完 · 选下一段继续")
+        except RuntimeError:
+            pass
+        applog.log(
+            "camera",
+            f"回放段尾止损 开始 start={_hhmmss(seg.start)} "
+            f"（{time.monotonic() - self._last_frame_at:.1f} 秒无新帧，"
+            f"进度 {self._elapsed() / 1000:.0f}/{total / 1000:.0f}s）",
+        )
+        threading.Thread(target=self._prep_tunnel_worker, daemon=True).start()
+
+    def _prep_tunnel_worker(self) -> None:
+        """后台把重开要付的成本先付掉：换隧道 + 等设备放掉旧会话。"""
+        service = camera_service()
+        t0 = time.monotonic()
+        # 主线程刚 ``stop()`` 掉播放器：给 RTSP 的 TEARDOWN 一点时间走到 go2rtc，
+        # 别让"消费者还没退、流已被删"这个组合又出现一次。
+        time.sleep(0.2)
+        try:
+            # ``reset_relay`` 会先删流、留 ``_DROP_GAP`` 让 MSG_CLOSE 出门再关
+            # socket。播放器的 RTSP 连接会在这时候断，但它已冻在最后一帧。
+            service.reset_relay(self._did)
+        except Exception:  # noqa: BLE001 - 拆失败就让下面那句"等"白付，_play 会兜底
+            pass
+        time.sleep(self._RELEASE_WAIT)
+        if self._closing:
+            return
+        applog.log("camera", f"回放段尾止损 完成 用时={time.monotonic() - t0:.1f}s")
+        self._prepared.emit(0)
+
+    def _on_prepared(self, _token: int) -> None:
+        if self._closing:
+            return
+        self._tunnel_ready = True
+
+    def _await_tunnel(self, seg: RecordSegment, tries: int) -> None:
+        """止损还在收尾就先等（最多 3 秒），等到了再铺源——用户点得太快才走这里。"""
+        if self._closing or self._current is None or self._current.start != seg.start:
+            return
+        if self._tunnel_ready or tries >= 30:
+            ready = self._tunnel_ready
+            self._tunnel_ready = False
+            self._reopen(seg, fresh=not ready)
+            return
+        QTimer.singleShot(100, lambda: self._await_tunnel(seg, tries + 1))
 
     def _arm_watch(self, timeout_ms: int) -> None:
         self._frame_watch.start(timeout_ms)
@@ -1042,6 +1170,10 @@ class PlaybackWindow(QWidget):
         就永远停在"正在重新连接"，用户看到的是一圈永动的转圈（2026-12-02 真机）。
         """
         if self._closing or self._current is None:
+            return
+        if self._tail_prep:
+            # 段尾止损正在后台拆旧会话：播放器这会儿报的错是拆流引起的，
+            # 不是这一段坏了。别重开、也别弹"画面没出来"。
             return
         if self._switch_pending:
             # 热跳到点：这 5 秒里有没有多出帧来？没多 = 跳转其实没换成
@@ -1105,6 +1237,10 @@ class PlaybackWindow(QWidget):
             )
         elif state == CameraView.ERROR:
             self._frame_watch.stop()
+            if self._tail_prep:
+                # 止损拆掉了旧会话，RTSP 连接应声断开——这是有意的，不重开。
+                applog.log("camera", "回放段尾止损：旧会话断开（预期）")
+                return
             if self._switch_pending:
                 # 热跳没换成：直接换隧道重开，别先算一遍"从没出过画面"。
                 self._switch_pending = False
@@ -1209,6 +1345,9 @@ class PlaybackWindow(QWidget):
             self._retry.show()
             return
         self._view.play(url)
+        # 新会话已经起来了，止损那一轮到此为止（后面若再播到段尾会重新开一轮）
+        self._tail_prep = False
+        self._tunnel_ready = False
         # 地址到手之后剩下的就是拨号 + 等 GOP：这一段照样会给超时，重新起表
         self._arm_watch(15000)
 
@@ -1242,6 +1381,8 @@ class PlaybackWindow(QWidget):
             self._prog.setMaximum(total)
             self._prog.setValue(total)
             self._time.setText(f"{self._clock(total)} / {self._clock(total)}")
+        # 真 EOS 也走一次段尾止损（这条路径平时不触发，设备停推才是常态）
+        self._on_segment_ended()
 
     # -- 收尾 ------------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802

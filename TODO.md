@@ -126,6 +126,23 @@
 
 ## 最近完成（2026-11-15 ~ 12-08）
 
+- **切段 7.35 s → 3.4 s：把"拆隧道 + 等设备放会话"挪到点击之前（2026-12-08 晚）**：
+  用户嫌 7.35 s 仍太慢，问能不能照 mijia-desktop 重写摄像头部分。
+  两个只读探针先否掉了"学它让会话常驻"这条路：把回放 producer 的读超时改成
+  `continue`、段尾不死之后，jump **受理 1 ms 但 `0x10D` 写不出去**
+  （`write udp … i/o timeout`）——段尾后那条 MISS 通道已经废了，设备不再接命令，
+  **go2rtc 侧不需要改**（临时树在 `build/_archive-g2r-tail-20261208/`）。
+  真正白等的是产品顺序：`reset_relay` + `_RELEASE_WAIT` 2 s 全压在用户点下一段之后，
+  而新会话本身只要 `open 1.07 + 首帧 2.46`（`probe_seg_tail_cooldown.py`：段尾后
+  冷却 2 秒可行）。
+  → 新增**段尾止损**（`_on_segment_ended` / `_prep_tunnel_worker` / `_await_tunnel`）：
+  心跳发现停推（连 3 拍、且进度接近段尾、且 PLAYING）就在后台 `silence_audio` +
+  **`release_player()`** + `reset_relay` + 等 2 s，置 `_tunnel_ready`；用户点下一段
+  时直接铺源。**必须销毁播放器而不是 stop**：只提前拆会话、复用旧 `QMediaPlayer`
+  实测反而 18.5 s（open 1.1 s + 首帧 17 s），销毁重建后 3.4 s。
+  端到端三轮 **3.42 / 3.40 / 3.56 s**；回归 `verify_playback_window.py` 73 → **79 项**。
+  细节：`docs/dev/camera.md`「段尾止损」；对方对比结论：`docs/reference/mijia-desktop-video.md` §6.2.5。
+
 - **切段还是卡：真因是"段尾之后再热跳"+ 删流后立刻关 socket（2026-12-08 凌晨，三个只读探针）**：
   上一轮修完用户复报"问题似乎还是没解决"。日志这次的时序很干净：
   `00:24:18 换段 jump=ok state=playing` → `00:24:23 受理了但没画面（5 秒 0 帧）`

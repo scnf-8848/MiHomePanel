@@ -345,6 +345,59 @@ def main() -> int:
             win._frame_watch.stop()
             service.playback_source = False
 
+            # **段尾止损**：真实路径是心跳先发现停推（不是等用户点了下一段才发现）。
+            # 止损把"换隧道 + 等设备放会话"挪到点击之前，点下一段时直接铺源。
+            segs_now = service._records
+            win._current = segs_now[0]
+            win._seg_base = 0
+            win._played_ok = True
+            win._tail_prep = False
+            win._tunnel_ready = False
+            win._stall_ticks = 3
+            win._last_frame_at = time.monotonic() - 3.0
+            win._view._state = pw.CameraView.PLAYING
+            service.playback_source = True
+            win._view.position = lambda: 60_000  # type: ignore[method-assign]
+            resets = len([c for c in service.calls if c[0] == "reset_relay"])
+            win._on_segment_ended()
+            check("段尾止损自己开一轮", win._tail_prep, str(win._tail_prep))
+            pump(app, 0.6)
+            check(
+                "止损真的换了隧道",
+                len([c for c in service.calls if c[0] == "reset_relay"]) == resets + 1,
+                str(service.calls),
+            )
+            check("止损完成标记隧道可用", win._tunnel_ready, str(win._tunnel_ready))
+            # 止损拆流会让播放器报错：那是预期的，不该弹重试、也不该自动重开。
+            opens = len([c for c in service.calls if c[0] == "open"])
+            win._retry.hide()
+            win._on_view_state(pw.CameraView.ERROR)
+            pump(app, 0.2)
+            check(
+                "止损中报错不重开",
+                len([c for c in service.calls if c[0] == "open"]) == opens
+                and win._retry.isHidden(),
+                str(service.calls),
+            )
+            # 点下一段：隧道早换好了，不能再 reset 一次（那正是 7.35 秒的来源）。
+            resets = len([c for c in service.calls if c[0] == "reset_relay"])
+            win._last_play_at = 0.0
+            win._play(segs_now[1])
+            pump(app, 0.5)
+            check(
+                "止损后点下一段不再换隧道",
+                len([c for c in service.calls if c[0] == "reset_relay"]) == resets,
+                str(service.calls),
+            )
+            check(
+                "止损后点下一段直接铺源",
+                len([c for c in service.calls if c[0] == "open"]) > opens,
+                str(service.calls),
+            )
+            feed()
+            win._frame_watch.stop()
+            service.playback_source = False
+
             # 刚读完索引就点段：先等一下再拨。这段等待已经从 1.5 秒压到 0.4 秒
             # ——读索引结束时 `_load_worker` 已经换过隧道（读完索引就 reset），
             # 设备侧那条会话被 MSG_CLOSE 放掉了，不需要再靠超时硬等。
