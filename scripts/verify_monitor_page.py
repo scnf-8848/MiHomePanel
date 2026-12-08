@@ -140,7 +140,7 @@ def main() -> int:
           LAYOUT_SPECS["1+2"].row_stretch, (2, 1))
 
     print("\n2) 落盘：布局与格子")
-    check("偏好版本升到 23", PREFS_VERSION, 23)
+    check("偏好版本升到 24", PREFS_VERSION, 24)
     store = make_store(tmp)
     p = store.prefs
     check("默认单窗口", p.monitor_layout, "1x1")

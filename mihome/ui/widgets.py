@@ -400,6 +400,42 @@ def paint_chip_glyph(p: QPainter, box: QRectF, kind: str, color: QColor) -> None
         p.drawPath(drop)
 
 
+#: disclosure 三角的默认几何：半边长 / 厚度。房间标题行与快捷场景条共用这一套，
+#: 两处的"能点开"在视觉上才是同一个记号。
+DISCLOSURE_HALF = 4.5
+DISCLOSURE_DEPTH = 2.6
+
+
+def paint_disclosure(
+    p: QPainter,
+    center: QPointF,
+    *,
+    collapsed: bool,
+    half: float = DISCLOSURE_HALF,
+    depth: float = DISCLOSURE_DEPTH,
+    color: str = "#000000",
+    width: float = 1.7,
+) -> None:
+    """画 disclosure 三角：收起 ▶ / 展开 ▼。
+
+    只画一个记号，命中判定与状态都由调用方管（房间标题行、快捷场景条各一份）。
+    两处必须同一套几何——一个用 ▶ 一个用▽字号不同的三角，用户会以为是两种控件。
+    """
+    p.setPen(QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(Qt.NoBrush)
+    path = QPainterPath()
+    cx, cy = center.x(), center.y()
+    if collapsed:  # ▶
+        path.moveTo(QPointF(cx - depth, cy - half))
+        path.lineTo(QPointF(cx + depth, cy))
+        path.lineTo(QPointF(cx - depth, cy + half))
+    else:  # ▼
+        path.moveTo(QPointF(cx - half, cy - depth))
+        path.lineTo(QPointF(cx, cy + depth))
+        path.lineTo(QPointF(cx + half, cy - depth))
+    p.drawPath(path)
+
+
 class StatusChip(QWidget):
     """状态胶囊（米家首页那排"28.3-29.5°""灯亮 5"）。
 
@@ -822,6 +858,8 @@ __all__ = [
     "ToggleSwitch",
     "draw_text",
     "draw_text_block",
+    "paint_chip_glyph",
+    "paint_disclosure",
     "reserve_scrollbar",
     "rounded_path",
     "theme",

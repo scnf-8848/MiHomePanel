@@ -77,7 +77,9 @@ HIDDEN_ROOM_ID = "__hidden__"
 #: 从 mihome_app 取流走中继）。两个改动都只需改默认值/删键，老文件缺键即默认值。
 #: v23（2026-12-02）**删除** ``camera_network``：只走远程中继，局域网直连那条路
 #: 整条删掉了。老文件里留着这个键也没事，读进来直接忽略、下次保存就没了。
-PREFS_VERSION = 23
+#: v24（2026-12-08）新增 ``scene_collapsed``（快捷场景条按「家庭 + 房间」记收起态，
+#: 只存 True）。老文件缺这个键 = 全部展开，不用迁移。
+PREFS_VERSION = 24
 
 
 def describe_oserror(exc: OSError, target: Path | None = None) -> str:
@@ -354,6 +356,10 @@ class Prefs:
         self.monitor_cells: list[str] = []
         #: 首页末尾「已隐藏设备」分组是否收起（只留标题行）
         self.hidden_collapsed = False
+        #: 「快捷场景」条按**家庭 + 房间**记收起态：``{home_id: {room_id: True}}``，
+        #: 房间键 ``"*"`` = 「全部设备」（卡片墙按房间筛选，每个视图各记各的）。
+        #: **只存收起的**：展开是默认值，点开就把键删掉，文件不会随房间数膨胀。
+        self.scene_collapsed: dict[str, dict[str, bool]] = {}
         #: 启动时是否自动打开桌面挂件（设置 → 启动设置）。它只管"下次启动"，
         #: 左栏「桌面挂件」那个开关只管当次显隐，两者互不写对方。
         self.widget_autostart = False
@@ -484,6 +490,19 @@ class Prefs:
         # 只认真正的 true：老文件里没有这个键，坏数据（"yes" / 1）也不该让分组
         # 一开就收起——那是用户看不到自己的设备，比"没记住"糟得多。
         self.hidden_collapsed = data.get("hidden_collapsed") is True
+        # 快捷场景条的收起态：嵌套只认「字符串 key → 只有 True 的字典」。坏数据
+        # （"yes" / 1 / 列表）一律当展开——收起会把整排场景藏起来，比"没记住"糟。
+        raw_scene_collapsed = data.get("scene_collapsed")
+        if isinstance(raw_scene_collapsed, dict):
+            for home_id, per_room in raw_scene_collapsed.items():
+                if not isinstance(home_id, str) or not isinstance(per_room, dict):
+                    continue
+                kept = {
+                    room_id: True for room_id, flag in per_room.items()
+                    if isinstance(room_id, str) and room_id and flag is True
+                }
+                if kept:
+                    self.scene_collapsed[home_id] = kept
         # 桌面挂件：开关只认真正的 true；设备表去重去空、按上限裁掉；列数越界
         # 退回默认而不是钳到边界（用户手改文件改成 99，更可能是想要默认布局）；
         # 几何必须是 4 个整数且宽高为正，否则当作"没摆过"——半截坐标会让窗口
@@ -611,6 +630,7 @@ class Prefs:
             "hidden": self.hidden,
             "hidden_scenes": self.hidden_scenes,
             "hidden_collapsed": self.hidden_collapsed,
+            "scene_collapsed": {h: dict(v) for h, v in self.scene_collapsed.items()},
             "header_show": dict(self.header_show),
             "speaker_command_did": self.speaker_command_did,
             "speaker_silent": self.speaker_silent,
@@ -1178,6 +1198,33 @@ class Prefs:
         if self.hidden_collapsed == collapsed:
             return False
         self.hidden_collapsed = collapsed
+        self.save()
+        return True
+
+    # -- 快捷场景条的收起态（按家庭 + 房间） --------------------------------
+    def is_scene_bar_collapsed(self, home: str, room: str) -> bool:
+        """这个视图（家庭 + 房间，``"*"`` = 全部设备）的快捷场景条是否收起。
+
+        没记录 = 展开：默认应该是"看得到场景"，收起只是用户自己收的一次。
+        """
+        return self.scene_collapsed.get(home or "", {}).get(room or "*", False)
+
+    def set_scene_bar_collapsed(self, home: str, room: str, collapsed: bool) -> bool:
+        """记下某个视图的收起态。返回是否真的变了（没变就不写盘）。"""
+        home = home or ""
+        room = room or "*"
+        per_room = self.scene_collapsed.get(home) or {}
+        if collapsed == per_room.get(room, False):
+            return False
+        if collapsed:
+            self.scene_collapsed[home] = {**per_room, room: True}
+        else:
+            # 展开 = 默认值，键直接删掉（否则每个点过的房间都会在文件里留一行 False）
+            kept = {k: v for k, v in per_room.items() if k != room}
+            if kept:
+                self.scene_collapsed[home] = kept
+            else:
+                self.scene_collapsed.pop(home, None)
         self.save()
         return True
 

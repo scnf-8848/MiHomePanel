@@ -28,7 +28,6 @@ from typing import Any
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import (
-    QColor,
     QDesktopServices,
     QFont,
     QFontMetrics,
@@ -36,7 +35,6 @@ from PySide6.QtGui import (
     QImage,
     QPainter,
     QPainterPath,
-    QPen,
     QPixmap,
     QRegion,
 )
@@ -63,7 +61,7 @@ from .device_card import DeviceCard
 from .dnd import DragGesture, DragGuard
 from .menu import Menu, add_choice, submenu
 from .scene_bar import SceneBar
-from .widgets import IconProvider, draw_text
+from .widgets import IconProvider, draw_text, paint_disclosure
 
 
 def rounded_shot(widget: QWidget) -> QPixmap:
@@ -254,23 +252,13 @@ class _RoomHeader(QWidget):
         p.end()
 
     def _paint_chevron(self, p: QPainter, pal: theme.Palette, x: float) -> None:
-        """紧跟标题的 disclosure 三角：收起 ▶ / 展开 ▼。"""
+        """紧跟标题的 disclosure 三角：收起 ▶ / 展开 ▼（画法在 widgets）。"""
         color = pal.text_soft if self._hover else pal.text_mute
-        p.setPen(QPen(QColor(color), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        cx = x + self._CHEV_HALF
-        cy = self.height() / 2
-        half, depth = self._CHEV_HALF, self._CHEV_DEPTH
-        path = QPainterPath()
-        if self._collapsed:  # ▶
-            path.moveTo(QPointF(cx - depth, cy - half))
-            path.lineTo(QPointF(cx + depth, cy))
-            path.lineTo(QPointF(cx - depth, cy + half))
-        else:  # ▼
-            path.moveTo(QPointF(cx - half, cy - depth))
-            path.lineTo(QPointF(cx, cy + depth))
-            path.lineTo(QPointF(cx + half, cy - depth))
-        p.drawPath(path)
+        paint_disclosure(
+            p, QPointF(x + self._CHEV_HALF, self.height() / 2),
+            collapsed=self._collapsed, half=self._CHEV_HALF, depth=self._CHEV_DEPTH,
+            color=color,
+        )
 
 
 class _GroupLabel(QWidget):
@@ -550,9 +538,12 @@ class WallView(QScrollArea):
             bar = SceneBar(self._p)
             bar.scene_run.connect(self.scene_run)
             bar.scene_menu.connect(self._on_scene_menu)
+            bar.collapse_changed.connect(self._on_scene_collapsed)
             # 先入布局再加内容，理由同 build()：否则会先当顶层窗口闪一下
             self._col.insertWidget(0, bar)
             self.scene_bar = bar
+            # 收起态要按**当前视图**（家庭 + 房间筛选）灌进去，不能沿用上一次的
+            bar.set_collapsed(self._scene_collapsed())
             bar.set_scenes(scenes)
             return
         self.scene_bar.set_scenes(scenes)
@@ -566,9 +557,11 @@ class WallView(QScrollArea):
             self.scene_bar = SceneBar(self._p)
             self.scene_bar.scene_run.connect(self.scene_run)
             self.scene_bar.scene_menu.connect(self._on_scene_menu)
+            self.scene_bar.collapse_changed.connect(self._on_scene_collapsed)
             # 先入布局再加内容：set_scenes 末尾会 setVisible(True)，此时若还没有父控件，
             # Qt 会把它当成独立顶层窗口先 show 一次——切主题重建时就是那一闪的小窗。
             self._col.addWidget(self.scene_bar)
+            self.scene_bar.set_collapsed(self._scene_collapsed())
             self.scene_bar.set_scenes(scenes)
 
         for view in self._store.rooms(self._home or None):
@@ -1123,6 +1116,22 @@ class WallView(QScrollArea):
         """当前筛选的房间 id；``"*"`` = 全部设备。"""
         return self._room_filter
 
+    # -- 快捷场景条的收起态（按家庭 + 房间各记一份） ----------------------
+    def _scene_collapsed(self) -> bool:
+        """当前视图对应的收起态。判据就是"哪个家庭 + 哪个房间筛选"。"""
+        return self._store.prefs.is_scene_bar_collapsed(self._home, self._room_filter)
+
+    def _apply_scene_collapsed(self) -> None:
+        """把当前视图的收起态套到场景条上（换房间 / 重建后都要调）。"""
+        if self.scene_bar is not None:
+            self.scene_bar.set_collapsed(self._scene_collapsed())
+
+    def _on_scene_collapsed(self, collapsed: bool) -> None:
+        """用户点了场景条标题行：条自己已经改好状态，这里只落盘。"""
+        self._store.prefs.set_scene_bar_collapsed(
+            self._home, self._room_filter, collapsed,
+        )
+
     def _apply_room_filter(self) -> None:
         """按 ``_room_filter`` 收起 / 放出各分区——**隐藏，不重建**。
 
@@ -1143,6 +1152,9 @@ class WallView(QScrollArea):
             self._room_filter = "*"
             for section in self._sections:
                 section.setVisible(True)
+        # 场景条不跟着分区收起：它是全屋的入口，每个视图各记一份收起态，
+        # 换房间时按新房间的记录重套（"全部设备"点开的那次，收在客厅也要开着）
+        self._apply_scene_collapsed()
         self._relayout()
         self._check_active_visible()
 

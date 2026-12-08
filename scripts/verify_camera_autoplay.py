@@ -83,7 +83,7 @@ def main() -> None:
     prefs = Prefs(_TMP / "prefs.json")
     check("camera_preheat 字段已移除", hasattr(prefs, "camera_preheat"), False)
     check("取流方式字段已移除", hasattr(prefs, "camera_network"), False)
-    check("偏好版本 v23", PREFS_VERSION, 23)
+    check("偏好版本 v24", PREFS_VERSION, 24)
 
     # 6. 设置页已无两个开关的信号 / 控件方法
     check("设置页无预热信号", hasattr(SettingsDialog, "camera_preheat_changed"), False)

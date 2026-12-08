@@ -396,6 +396,8 @@ def _no_persist() -> None:
               "widget_collapsed", "widget_layer", "widget_locked", "widget_bg",
               # 顶栏三块胶囊的显隐（2026-11-22）
               "header_show",
+              # 快捷场景条按「家庭 + 房间」的收起态（2026-12-08）
+              "scene_collapsed",
           ]),
           str(sorted(payload)))
 

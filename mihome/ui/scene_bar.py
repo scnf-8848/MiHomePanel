@@ -5,23 +5,33 @@
 
 呈现上用一排胶囊，横向排列、多了换行。没有用卡片，是因为场景是**一次性动作**
 而不是**有状态的设备**——用卡片会让它看起来像"可以打开的东西"。
+
+**可以收起**（2026-12-08 用户要的）：标题行左侧一个 disclosure 三角，点整行收起 /
+展开，收起后只剩标题行。收起态**按"家庭 + 房间"分别记**（卡片墙现在按房间筛选，
+"全部设备"和每一间房各是一个视图），落盘在 ``prefs.scene_collapsed``，
+由 :class:`WallView` 读写——条自己不知道当前看的是哪一间。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ..core import applog
 from . import theme
-from .widgets import draw_text
+from .widgets import DISCLOSURE_HALF, draw_text, paint_disclosure
 
 PILL_H = 60
 PILL_MIN_W = 163
 GAP = 12
+#: 标题行高 = 第一排胶囊的上边距。收起时整条只剩这么高。
+TITLE_H = 26
+#: 三角与标题之间 / 三角与计数之间
+_CHEV_GAP = 8
+_NOTE_GAP = 8
 
 
 class ScenePill(QWidget):
@@ -108,17 +118,24 @@ class ScenePill(QWidget):
 
 
 class SceneBar(QWidget):
-    """一行场景胶囊 + 标题。没有场景时整体隐藏。"""
+    """一行场景胶囊 + 可收起的标题行。没有场景时整体隐藏。"""
 
     scene_run = Signal(str)
     scene_menu = Signal(str, QPoint)
+    #: 用户点了标题行（收起 / 展开）。条自己已经把状态改好了，这里只是通知外面落盘
+    collapse_changed = Signal(bool)
 
     def __init__(self, palette: theme.Palette) -> None:
         super().__init__()
         self._p = palette
         self._title = "快捷场景"
         self._pills: list[ScenePill] = []
+        self._collapsed = False
+        self._hover_title = False
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # 标题行的悬停要换手型，得自己接 move 事件（胶囊是子控件，压在下面的区域
+        # 走不到这里，正好——只有标题行是"可点"的）
+        self.setMouseTracking(True)
 
     def set_palette(self, palette: theme.Palette) -> None:
         self._p = palette
@@ -126,6 +143,56 @@ class SceneBar(QWidget):
             pill.set_palette(palette)
         self.update()
 
+    # -- 收起 / 展开 -----------------------------------------------------
+    def set_collapsed(self, collapsed: bool) -> None:
+        """外部灌状态（卡片墙换房间 / 重建时读偏好走这里）。**不发**信号。"""
+        collapsed = bool(collapsed)
+        if collapsed == self._collapsed:
+            return
+        self._collapsed = collapsed
+        self._apply_collapsed()
+        self.update()
+
+    def is_collapsed(self) -> bool:
+        return self._collapsed
+
+    def _apply_collapsed(self) -> None:
+        """收起时把胶囊全部藏掉，只剩标题行。"""
+        for pill in self._pills:
+            pill.setVisible(not self._collapsed)
+        self._relayout()
+
+    def _title_rect(self) -> QRect:
+        return QRect(0, 0, self.width(), TITLE_H)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        # 用 release 而不是 press：按下后拖开再松手不该触发（与房间标题行同一口径）
+        if event.button() == Qt.LeftButton \
+                and self._title_rect().contains(event.position().toPoint()):
+            self._collapsed = not self._collapsed
+            self._apply_collapsed()
+            self.update()
+            self.collapse_changed.emit(self._collapsed)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        hot = self._title_rect().contains(event.position().toPoint())
+        if hot != self._hover_title:
+            self._hover_title = hot
+            self.setCursor(Qt.PointingHandCursor if hot else Qt.ArrowCursor)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover_title:
+            self._hover_title = False
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+        super().leaveEvent(event)
+
+    # -- 数据 ------------------------------------------------------------
     def set_scenes(self, scenes: list[dict[str, Any]]) -> None:
         for pill in self._pills:
             pill.setParent(None)
@@ -162,17 +229,26 @@ class SceneBar(QWidget):
                 f"{len(scenes)} 条全部跳过：enable 为假 {disabled} 条、"
                 f"缺 scene_id/name {nameless} 条",
             )
-        self._relayout()
+        # 收起态在这里也要重套一遍：`refresh_scenes()` 换胶囊走的是这条，
+        # 而它不清 `_collapsed`；不重套就是"收起状态下刷新一次，胶囊全冒出来"。
+        self._apply_collapsed()
         self.setVisible(bool(self._pills))
         applog.log(
             "scene",
             f"条更新：{len(scenes)} 条进、{len(self._pills)} 个胶囊出，"
-            f"可见={self.isVisible()} 高={self.height()}",
+            f"可见={self.isVisible()} 高={self.height()} 收起={self._collapsed}",
         )
 
     def _relayout(self) -> None:
+        if not self._pills:
+            self.setFixedHeight(0)
+            return
+        if self._collapsed:
+            # 收起 = 只剩标题行；胶囊留着（不销毁），展开时原地回来
+            self.setFixedHeight(TITLE_H)
+            return
         x = 0
-        y = 26
+        y = TITLE_H
         width = self.width() or 900
         for pill in self._pills:
             if x + pill.width() > width and x > 0:
@@ -180,7 +256,7 @@ class SceneBar(QWidget):
                 y += PILL_H + GAP
             pill.move(x, y)
             x += pill.width() + GAP
-        self.setFixedHeight(y + PILL_H if self._pills else 0)
+        self.setFixedHeight(y + PILL_H)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         self._relayout()
@@ -188,7 +264,24 @@ class SceneBar(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        draw_text(p, QRect(0, 0, self.width(), 22), self._title, size=12, color=self._p.text_mute)
+        pal = self._p
+        color = pal.text_soft if self._hover_title else pal.text_mute
+        font = QFont(p.font())
+        font.setPixelSize(12)
+        font.setWeight(QFont.Normal)
+        title_w = QFontMetrics(font).horizontalAdvance(self._title)
+        draw_text(p, QRect(0, 0, title_w + 6, TITLE_H), self._title, size=12, color=color)
+        # 三角紧跟标题（与房间标题行同一套几何 / 同一个画法）：放最右边会离标题
+        # 隔一整行空白，没人会想到那一行能点，也就谈不上"发现得了"。
+        cx = title_w + _CHEV_GAP + DISCLOSURE_HALF
+        paint_disclosure(p, QPointF(cx, TITLE_H / 2), collapsed=self._collapsed,
+                         color=color)
+        if self._collapsed and self._pills:
+            # 收起时报一下里面还有几条——只留一行光秃秃的标题，用户会以为场景
+            # 被删了；展开时胶囊自己就在数，不用再写一遍。
+            x = cx + DISCLOSURE_HALF + _NOTE_GAP
+            draw_text(p, QRect(x, 0, max(0, self.width() - x - 8), TITLE_H),
+                      f"{len(self._pills)} 个", size=11, color=pal.text_mute)
         p.end()
 
 
