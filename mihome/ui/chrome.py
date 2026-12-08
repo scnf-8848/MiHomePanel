@@ -171,6 +171,18 @@ def _dithered_image(pw: int, ph: int, surface) -> QImage:
     return img.copy()
 
 
+def drop_backdrop_cache() -> int:
+    """丢掉整窗背景图缓存，返回放掉几张。
+
+    一张 2380×1575 就是 14.3 MB（真机实测），而且它是**纯缓存**：下次 ``paintEvent``
+    会按同一套参数重算一遍（几十毫秒），画面一模一样。收进托盘时调（见
+    ``ui/main_window.py: release_background_memory``）。
+    """
+    n = len(_backdrop_cache)
+    _backdrop_cache.clear()
+    return n
+
+
 def _backdrop_pixmap(pw: int, ph: int, dpr: float, surface) -> QPixmap:
     """抖动背景图（带缓存）。同一尺寸重复调用直接命中。"""
     key = (pw, ph, round(dpr, 2), surface)
@@ -1280,6 +1292,7 @@ __all__ = [
     "WindowFrame",
     "bar_bg",
     "dialog_bar_bg",
+    "drop_backdrop_cache",
     "exec_with_dim_click",
     "floating_size",
     "outermost_window",

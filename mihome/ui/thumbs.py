@@ -133,6 +133,18 @@ class ThumbCache:
             pass
         return pix
 
+    def clear_memory(self) -> int:
+        """只丢内存里那几张 ``QPixmap``，返回放掉几张。磁盘那份不动。
+
+        收进托盘时用（``MonitorPage.release_posters`` 会连带把格子封面一起放）：
+        一张 480×270 的图约 0.5 MB，十几台设备就是好几 MB，而下次 ``get()``
+        从盘上读一张 JPEG 只要 1 ms 上下。**必须和引用一起放**——只清这张表、
+        控件里还攥着同一张 pixmap 的话，一个字节都省不下来。
+        """
+        n = len(self._mem)
+        self._mem.clear()
+        return n
+
     def drop(self, did: str) -> None:
         name = _safe_name(did)
         self._mem.pop(name, None)

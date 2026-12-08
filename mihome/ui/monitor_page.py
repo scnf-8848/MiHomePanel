@@ -606,6 +606,9 @@ class MonitorPage(QWidget):
         self._cells: list[CameraCell] = []
         self._sources: dict[str, SourceItem] = {}
         self._thumbs = thumbs if thumbs is not None else ThumbCache()
+        #: 封面是否被 ``release_posters`` 放掉过（收进托盘时）。重新显示要按盘上那份贴回来，
+        #: 否则用户回到监控页看到的是一片空封面，直到下一次刷新。
+        self._posters_released = False
         #: 正在取址的格子：did → token。切格 / 切页 / 停播都靠它作废旧任务
         self._pending: dict[str, int] = {}
         self._token = 0
@@ -1216,12 +1219,41 @@ class MonitorPage(QWidget):
             cell.set_palette(palette)
         self.update()
 
+    def release_posters(self) -> int:
+        """把内存里的封面 / 列表缩略图放掉，返回放掉几张（磁盘那份不动）。
+
+        收进托盘时调（见 ``ui/main_window.py: release_background_memory``）：一张
+        480×270 约 0.5 MB，十几台就是好几 MB。**引用必须一起放**——只清
+        ``ThumbCache._mem``、格子里还攥着同一张 pixmap 的话，一个字节都省不下来。
+
+        回来时 ``showEvent`` 会按磁盘上的 JPEG 重新贴（``_restore_posters``），
+        所以这里把 ``_posters_released`` 立起来。
+        """
+        n = self._thumbs.clear_memory()
+        for item in self._sources.values():
+            item.set_thumb(None)
+        for cell in self._cells:
+            cell.set_poster(None)
+        self._posters_released = True
+        return n
+
+    def _restore_posters(self) -> None:
+        """把 ``release_posters`` 放掉的封面按盘上那份贴回来（页重新出现时）。"""
+        self._posters_released = False
+        for did, item in self._sources.items():
+            item.set_thumb(self._thumbs.get(did))
+        for cell in self._cells:
+            if cell.did:
+                cell.set_poster(self._thumbs.get(cell.did))
+
     def hideEvent(self, event) -> None:  # noqa: N802
         self.stop_all()
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if self._posters_released:
+            self._restore_posters()
         # 不自动播（用户 2026-11-19 定）：画面等用户点播放键。
         # 2026-12-02 起只走远程中继，地址必须现建 relay 才有，预热没有意义。
 

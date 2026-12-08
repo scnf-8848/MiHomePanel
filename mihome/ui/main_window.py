@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
 from typing import Any
@@ -30,7 +31,14 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QShortcut
+from PySide6.QtGui import (
+    QColor,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPixmapCache,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -41,7 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
-from ..core import applog, climate as climate_mod, scene_shortcut, speaker
+from ..core import applog, climate as climate_mod, memtrim, scene_shortcut, speaker
 from ..core.alerts import ERROR, TOAST_COOLDOWN, Alert, AlertPolicy
 from ..core.camera import shared as camera_service
 from ..core.api import Client, explain
@@ -75,6 +83,17 @@ POLL_MS = 3000
 #: 15 秒是比较出来的折中——再降（30/60 秒）每小时只少几十次请求，但"从托盘点开"
 #: 的第一眼更容易看到旧值（点开会立刻补一轮，可那一轮也得几百毫秒才回来）。
 POLL_HIDDEN_MS = 15_000
+#: 后台压工作集：收进托盘 / 最小化之后，隔这么久把已经用不到的页换出去。
+#: **不能立刻压**：hide 那一下还在收尾（存设置、关会话、监控页存封面），
+#: 压完马上又被摸回来，等于白缺页一轮。
+BACKGROUND_TRIM_DELAY_MS = 2500
+#: 开机直接进托盘时，等这么久再压第一次（那时首屏数据才刚落定，别在加载中途压）。
+BACKGROUND_TRIM_START_MS = 15_000
+#: 后台复查的节奏。实测压完 30 秒工作集回到 21 MB（轮询 + 挂件重绘摸回来一部分），
+#: 放着不管会慢慢爬回 100 MB 上下；5 分钟压一次，缺页量小到看不出来。
+BACKGROUND_TRIM_MS = 5 * 60 * 1000
+#: 工作集低于这个数就不必再压——压了也只是把冷页换出去，白让缺页。
+BACKGROUND_TRIM_FLOOR_MB = 60.0
 #: 写入确认：写请求**回包成功**之后，等 mute 到期再多等一会儿，然后对这台设备
 #: 定向读卡片属性，直到读到的值和写进去的一致。
 #:
@@ -566,6 +585,16 @@ class MainWindow(QMainWindow):
         # 经 visibility_changed 再把它点亮）
         self.tray.set_widget_checked(self.widget_panel.isVisible())
         self.tray.set_status(self.status.text())
+        # 后台内存：``_trim_delay`` 是"收起来之后延后压一次"，``_trim_loop`` 是
+        # 后台复查（工作集又爬上来才压）。两个都只在窗口看不见时动，见
+        # ``release_background_memory`` / ``_page_out_if_needed``。
+        self._trim_delay = QTimer(self)
+        self._trim_delay.setSingleShot(True)
+        self._trim_delay.setInterval(BACKGROUND_TRIM_DELAY_MS)
+        self._trim_delay.timeout.connect(self._page_out_if_needed)
+        self._trim_loop = QTimer(self)
+        self._trim_loop.setInterval(BACKGROUND_TRIM_MS)
+        self._trim_loop.timeout.connect(self._page_out_if_needed)
         self._apply_poll_mode()
 
     # -- 设置持久化 ------------------------------------------------------
@@ -644,10 +673,18 @@ class MainWindow(QMainWindow):
         if self._pending_maximize:
             self._pending_maximize = False
             self._frame.set_maximized(True)
+        # 回到前台：别再后台换出了，否则用户一操作就一路缺页
+        self._trim_delay.stop()
+        self._trim_loop.stop()
         self._apply_poll_mode()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)
+        # 收进托盘 / 托盘不可用时收成挂件：窗口看不见了，主窗口那几张整窗大小的图
+        # 和监控页封面就可以放了（挂件自己的卡片不受影响，见 release_background_memory）。
+        # 退出流程里不碰：``quit_app`` 先 shutdown 再 hide，这里再动只是白忙。
+        if not self._quitting:
+            self.release_background_memory("窗口隐藏")
         self._apply_poll_mode()
 
     def _save_settings(self) -> None:
@@ -741,6 +778,8 @@ class MainWindow(QMainWindow):
             if self.isMinimized():
                 # 最小化后画面完全不可见，暂停等于继续占着观看位
                 self._release_camera_sessions("窗口最小化")
+                # 只放缓存、不换出：还原是一次点击的事，让用户等一轮缺页不值
+                self.release_background_memory("窗口最小化", page_out=False)
             # 最小化 / 还原都改轮询频率（还原那一支顺带立刻补一轮）
             self._apply_poll_mode()
 
@@ -754,6 +793,64 @@ class MainWindow(QMainWindow):
         close_all_playbacks()
         self.wall.stop_playback(reason)
         playbacks().release(None, reason)
+
+    # -- 后台内存 --------------------------------------------------------
+    def _in_background(self) -> bool:
+        """窗口对用户不可见：收进托盘、最小化、开机直接进托盘（从没 show 过）。"""
+        return (not self.isVisible()) or self.isMinimized()
+
+    def release_background_memory(self, reason: str, *, page_out: bool = True) -> None:
+        """把主窗口用不到的东西放掉。**桌面挂件与轮询一概不动**。
+
+        两层，理由与实测数字见 ``core/memtrim.py``：
+
+        * 真释放（私有提交跟着掉）：整窗抖动背景图、图标 provider 的缩放结果、
+          监控页的封面 / 列表缩略图、``QPixmapCache``。全是**纯缓存**，下次
+          重绘 / 从盘读就回来（背景图重算几十毫秒，一张图标 1 ms 上下）。
+        * 换出去（只掉工作集）：``EmptyWorkingSet``，交给 ``_page_out_if_needed``
+          延后执行——刚 hide 完就压，页马上又被收尾动作摸回来。
+
+        ``page_out=False`` 只放缓存（最小化用：一键就能还原，不值得让用户等缺页）。
+        """
+        if self._quitting:
+            return
+        before = memtrim.working_set_mb()
+        backdrop = chrome.drop_backdrop_cache()
+        QPixmapCache.clear()
+        icons = self.icon_provider.release()
+        posters = self.monitor_page.release_posters()
+        # Python 侧的容器（卡片状态、缩略图键）也要收一遍，否则 arena 不还给系统
+        gc.collect()
+        applog.log(
+            "memory",
+            f"{reason}：放掉 背景图 {backdrop} 张 / 图标 {icons} 个型号 / "
+            f"封面 {posters} 张，工作集 {before:.0f} → {memtrim.working_set_mb():.0f} MB",
+        )
+        if page_out:
+            self._trim_delay.start()
+            self._trim_loop.start()
+
+    def _page_out_if_needed(self) -> None:
+        """后台复查：确实看不见、确实没在播、工作集也确实爬上来了，才换出去。"""
+        if self._quitting or not self._in_background():
+            # 回到前台了：定时器停掉，下次收起来再开
+            self._trim_delay.stop()
+            self._trim_loop.stop()
+            return
+        from .camera_view import playbacks
+
+        if playbacks().count():
+            # 还在播画面（挂件上不会有，但别把这条路堵死）：一边播一边缺页最亏
+            return
+        if memtrim.working_set_mb() < BACKGROUND_TRIM_FLOOR_MB:
+            return
+        before = memtrim.working_set_mb()
+        ok = memtrim.empty_working_set()
+        applog.log(
+            "memory",
+            f"后台换出：工作集 {before:.0f} → {memtrim.working_set_mb():.0f} MB"
+            f"（{'已换出' if ok else '系统没同意'}）",
+        )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._should_hide_to_tray():
@@ -893,6 +990,10 @@ class MainWindow(QMainWindow):
             self._show_login()
             return
         self.store.load()
+        # 开机直接进托盘（窗口从没 show 过）时，等首屏数据落定再压一次工作集；
+        # 正常启动时窗口是可见的，``_page_out_if_needed`` 自己会跳过。
+        QTimer.singleShot(BACKGROUND_TRIM_START_MS, self._page_out_if_needed)
+        self._trim_loop.start()
 
     def _show_login(self) -> None:
         from .login import LoginDialog

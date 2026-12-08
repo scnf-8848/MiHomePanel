@@ -167,6 +167,18 @@ class IconProvider(QWidget):
         self._scaled[key] = out
         return out
 
+    def release(self) -> int:
+        """丢掉已解码的产品图与缩放结果，返回放掉几个 model。
+
+        收进托盘时用：真机上 35 个型号的 168×168 原图（dpr=2 时是 336×336）
+        加起来 15 MB 上下。**纯缓存**——卡片 ``paintEvent`` 里还会走 ``scaled()``，
+        它会从盘上重新读（一张 PNG 解码 1 ms 上下），画面不变。
+        """
+        n = len(self._pix)
+        self._pix.clear()
+        self._scaled.clear()
+        return n
+
     def has(self, model: str) -> bool:
         return self._pix.get(model) is not None
 
