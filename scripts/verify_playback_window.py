@@ -899,8 +899,9 @@ def main() -> int:
         # 为什么要提前：0x10D 只能在"这一段还在推"时发，段尾一过会话就被设备
         # 作废（实测两次 0 帧）；把 endtime 拉长也没用，设备按段推、段尾就停
         # （probe_seg_cross.py：end=段尾+120s，段尾后 0 帧）。所以判据用
-        # _elapsed()，提前量 1.2 秒（probe_seg_chain.py：1.0/0.5/2.0 都是 0 断档，
-        # 0.2 会被吞）。
+        # _elapsed()，提前量 2200（真机 OSD 时间轴量出来的：丢的内容 = 提前量 -
+        # 播放器缓冲 1.5 秒，3000 时实丢 2 秒、2200 时约 1 秒，而小于 1600 会撞上
+        # 已停推的会话）。
         # 上一个用例把 camera_service 换成了 SlowService（读索引会卡住），
         # 这里必须换回来，否则 win2 永远拿不到索引。
         pw.camera_service = lambda: service  # type: ignore[assignment]
@@ -941,7 +942,7 @@ def main() -> int:
         )
         check("连播用例拿到索引", len(win2._records) >= 3, str(len(win2._records)))
 
-        base_jumps = arm(first, 57_500)  # 段尾前 2.5 秒（提前量 3000 减去缓冲）
+        base_jumps = arm(first, 58_000)  # 段尾前 2 秒（提前量 2200）
         win2._on_progress(0, 0)
         # 连播一旦发出就停用本段判定，等受理回来（`_on_jumped` 落了 `_seg_base`）
         # 再武装：受理前播放器常会先报一次 PLAYING 把 `_switch_pending` 清掉，而
@@ -1010,6 +1011,27 @@ def main() -> int:
         win2._chain_armed = False
         win2._on_jumped(win2._token, True)
         check("热跳成功后就绪", win2._chain_armed is True)
+
+        # 基线要落在"画面真的换成新段"那一刻，而不是发出热跳那一刻：热跳只换
+        # producer，播放器手上还压着约 1.5 秒旧帧（真机 OSD 时间轴：触发 t=56.8，
+        # 画面 t≈58.3 才跳到下一段）。取发跳位置的话，进度条与连播判据都比画面
+        # 快 1.5 秒，第二段起每次多丢 1.5 秒画面——用户看到的"将近 5 秒"就是它。
+        win2._jump_base = 40_000
+        win2._seg_base = 0
+        win2._chain_armed = False
+        win2._on_jumped(win2._token, True)
+        check(
+            "热跳基线让开换段延迟",
+            win2._seg_base == 40_000 + win2._SWITCH_LAG_MS,
+            f"base={win2._seg_base} lag={win2._SWITCH_LAG_MS}",
+        )
+        # 提前量必须大于换段延迟，否则命令还没到设备就已经停推了（真机 1.2 秒
+        # 那次：jump=ok、5 秒 4 帧、落回重开断 19 秒）。
+        check(
+            "提前量大于换段延迟",
+            win2._CHAIN_LEAD_MS > win2._SWITCH_LAG_MS,
+            f"lead={win2._CHAIN_LEAD_MS} lag={win2._SWITCH_LAG_MS}",
+        )
         win2._frame_watch.stop()
         win2.close()
         pump(app, 0.2)
