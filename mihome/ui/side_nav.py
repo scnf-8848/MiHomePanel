@@ -153,7 +153,12 @@ class SideNav(QWidget):
         self._rows = rows
         self._content_h = y
         self._offset = 0
-        self._active = ("", "*")
+        # 重建**不重置**高亮：隐藏设备 / 改排序都会走到这里，用户明明停在某一间
+        # 房，跳回"全部设备"就等于把墙的筛选和侧栏的说法弄成两回事
+        # （卡片墙现在按房间筛选，两边不一致是看得见的分歧）。
+        # 只有原来那一行真的没了（切家庭、房间被删）才回"全部设备"。
+        if not any((r.home, r.room) == self._active for r in rows):
+            self._active = ("", "*")
         self.update()
 
     def set_active(self, home: str, room: str) -> None:

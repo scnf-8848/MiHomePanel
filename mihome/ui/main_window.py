@@ -531,8 +531,6 @@ class MainWindow(QMainWindow):
         self._pending_maximize = False
         #: 启动落点的"房间"要等拓扑加载完才能算，只在第一次 ``_on_loaded`` 消费一次
         self._start_placement_pending = True
-        #: 待滚到的 (home, room)；从托盘启动时窗口还没显示，等首次显示后再滚一次
-        self._pending_start_room: tuple[str, str] | None = None
         #: 窗口是否至少显示过一次。开机直接进托盘（从没 show 过）时不能把几何落盘，
         #: 否则退出时存下的是"没显示过的窗口"，把用户上次调好的大小覆盖掉
         self._ever_shown = False
@@ -611,55 +609,38 @@ class MainWindow(QMainWindow):
         self._show_page(self._zone_pages[page], page)
 
     def _start_room(self, home: str) -> str | None:
-        """启动时该高亮哪个房间；``None`` 表示"全部设备"。
+        """启动时该"只看"哪个房间；``None`` 表示"全部设备"。
 
         只有恢复开关打开、且记录的家庭就是当前家庭时才用 ``last_room``；
-        其余情况（开关关掉、家庭已不存在、房间被删 / id 对不上）一律回该家庭
-        第一个普通房间。没有普通房间时退回"全部设备"，不报错也不卡住。
+        其余情况（开关关掉、家庭已不存在、房间被删 / id 对不上）一律回"全部设备"。
 
-        用 ``rooms()`` 而不是 ``room_entries()`` 是有意的：这里的候选是"墙上
-        真能滚过去的分区"。设备全被隐藏的房间在墙上没有分区（隐藏项集中在
-        末尾那组），落进去只会看到一片空白，所以它不参与启动落点——**这不
-        等于房间不存在**，房间仍在 ``room_entries()`` 里，设置页照样能管理。
+        房间入口 2026-12-08 起是**筛选**而不是滚动，所以这里不再有"默认落到
+        第一个普通房间"那条：那样开机就只看得到一间房，别的设备全被藏起来。
+        候选房间用 ``rooms()`` 而不是 ``room_entries()``：筛的是墙上真有的分区，
+        设备全被隐藏的房间在墙上没有分区（它们集中在末尾那组），筛它只会得到空墙。
         """
-        rooms = [v.room for v in self.store.rooms(home) if v.kind == "room"]
-        if (self.prefs.restore_last_page and self.prefs.last_home == home):
-            want = self.prefs.last_room
-            if want == "*":
-                return None
-            if want and want in rooms:
-                return want
-        return rooms[0] if rooms else None
+        if not (self.prefs.restore_last_page and self.prefs.last_home == home):
+            return None
+        want = self.prefs.last_room
+        if not want or want == "*":
+            return None
+        rooms = [v.room for v in self.store.rooms(home)]
+        return want if want in rooms else None
 
     def _apply_start_room(self, home: str) -> None:
-        """把启动落点同步到侧栏高亮与卡片墙滚动位置。"""
+        """把启动落点同步到侧栏高亮与卡片墙的筛选。"""
         room = self._start_room(home)
         if room:
             self.nav.set_active(home, room)
-            self._pending_start_room = (home, room)
+            self.wall.set_room_filter(home, room)
         else:
-            # 没有普通房间 / 上次停在全部设备：高亮"全部设备"并回到墙顶
+            # 没有普通房间 / 上次停在全部设备：高亮"全部设备"，墙上放出全部
             self.nav.set_active("", "*")
-            self._pending_start_room = (home, "*")
-        self._scroll_pending_start_room()
-        # 布局要到下一轮事件循环才定下来，稍后再校一次滚动位置
-        QTimer.singleShot(0, self._scroll_pending_start_room)
-
-    def _scroll_pending_start_room(self) -> None:
-        """滚动到启动房间。窗口还没显示时不消费，等首次显示后由 showEvent 再调。"""
-        if self._pending_start_room is None:
-            return
-        home, room = self._pending_start_room
-        self.wall.scroll_to_room(home, room)
-        if self.isVisible():
-            self._pending_start_room = None
+            self.wall.set_room_filter("", "*")
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._ever_shown = True
-        if self._pending_start_room is not None:
-            # 从托盘启动时数据先到、窗口还没显示；显示后补一次启动房间的滚动
-            QTimer.singleShot(0, self._scroll_pending_start_room)
         if self._pending_maximize:
             self._pending_maximize = False
             self._frame.set_maximized(True)
@@ -1191,9 +1172,9 @@ class MainWindow(QMainWindow):
         self.prefs.set_last_page(zone or "wall")
 
     def _on_room_selected(self, home: str, room: str) -> None:
-        # 房间 = 卡片墙的入口：从任何功能区页面点回来都先回墙，再滚到那一间
+        # 房间 = 卡片墙的入口：从任何功能区页面点回来都先回墙，再只留那一间
         self._show_page(0, None)
-        self.wall.scroll_to_room(home, room)
+        self.wall.set_room_filter(home, room)
         # "全部设备"那一行的 home 是空串（它跨家庭复用），记录时补当前家庭
         self.prefs.set_last_room(home or self.store.active_home, room)
 
@@ -1206,7 +1187,11 @@ class MainWindow(QMainWindow):
         self.store.scenes = self.store.scenes_for(home_id)
         self.wall.set_home(home_id)
         self.nav.build(self.store, home_id)
-        # 切家庭后侧栏默认停在"全部设备"（build 会重置高亮），房间记录跟着更新
+        # 切家庭后侧栏默认停在"全部设备"。`build()` 现在会尽量保住原高亮（它只在
+        # 那一行真没了时才回"全部设备"），两个家庭房间 id 撞车的极端情况下会保错，
+        # 所以这里显式钉一次，和 `wall.set_home()` 清筛选保持一致。
+        self.nav.set_active("", "*")
+        # 房间记录跟着更新
         self.prefs.set_last_room(home_id, "*")
         self._settings().setValue("ui/active_home", home_id)
         self._update_header()

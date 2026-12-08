@@ -14,8 +14,12 @@
   鼠标悬停都会被打断，长跑还会内存抖动。
 * 房间分组只在**拓扑变化**时重建。设备状态变化走 ``update_cards(dids)``。
 
-（顶栏那口搜索框 2026-11-23 撤掉了，连同这里的按名过滤一起删——几十台设备靠
-房间分组和滚动就够找。要找回旧实现看 11-23 之前的提交。）
+侧栏点某个房间 = **只显示那一间**（``set_room_filter``，2026-12-08 用户改的；
+之前是"把墙滚过去"）。筛选靠收起其它分区的可见性实现，不重建——重建会停掉
+正在播的摄像头、丢掉卡片上的悬停与拖动状态。
+
+（顶栏那口搜索框 2026-11-23 撤掉了，连同这里的按名过滤一起删——找设备靠
+侧栏的房间筛选就够。要找回旧实现看 11-23 之前的提交。）
 """
 
 from __future__ import annotations
@@ -473,6 +477,10 @@ class WallView(QScrollArea):
         self._sections: list[RoomSection] = []
         self._cards: dict[str, DeviceCard] = {}
         self._home = ""
+        #: 房间筛选：``"*"`` = 全部设备，其余是 ``RoomView.room``（普通房间 / 未分组 /
+        #: 已隐藏那组的合成 id 都在内）。侧栏点某一间时把墙收成那一间，
+        #: 见 ``set_room_filter``（2026-12-08 用户改的交互，原来是滚过去）。
+        self._room_filter = "*"
 
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.NoFrame)
@@ -614,6 +622,10 @@ class WallView(QScrollArea):
             self._col.addWidget(self._placeholder("没有找到设备"))
         else:
             self._col.addStretch(1)
+
+        # 重建也得守住当前筛选：隐藏设备 / 改排序 / 切主题都会走到这里，
+        # 用户明明停在某一间房，重建后突然把别的房间放出来等于把他的选择弄丢了。
+        self._apply_room_filter()
 
     def _relayout(self) -> None:
         """让根布局重新分配各分区的高度。
@@ -1089,21 +1101,58 @@ class WallView(QScrollArea):
             return
         super().keyPressEvent(event)
 
-    def scroll_to_room(self, home: str, room: str) -> None:
-        """滚到指定家庭的指定房间。``room == "*"`` 回到顶部。"""
-        bar = self.verticalScrollBar()
-        if not room or room == "*":
-            bar.setValue(0)
+    # -- 房间筛选 ---------------------------------------------------------
+    def set_room_filter(self, home: str, room: str) -> None:
+        """墙上**只留**一个房间（``room == "*"`` 回全部设备），并回到顶部。
+
+        2026-12-08 用户改的交互：侧栏点房间原来是"把墙滚到那一间"，现在改
+        "只显示那一间的设备"。所以这里收的是可见性，别再改回滚动定位——
+        那会让"点房间"和"滚下去"变成同一件事，用户又回到几十台里找卡的状态。
+
+        ``home`` 只做校验：墙只画当前家庭的分区，点的是别的家庭时什么都不做
+        （切家庭由主窗口负责重建，重建后筛选自己回到 ``"*"``）。
+        """
+        room = room or "*"
+        if home and self._home and home != self._home:
             return
+        self._room_filter = room
+        self._apply_room_filter()
+        self.verticalScrollBar().setValue(0)
+
+    def room_filter(self) -> str:
+        """当前筛选的房间 id；``"*"`` = 全部设备。"""
+        return self._room_filter
+
+    def _apply_room_filter(self) -> None:
+        """按 ``_room_filter`` 收起 / 放出各分区——**隐藏，不重建**。
+
+        不重建的理由和"只刷一张卡"一样：整墙重建会停掉正在播的摄像头、丢掉
+        每张卡的悬停与拖动状态，而切房间只是"看不看得见"。收起的分区里若有
+        卡片在播，``_check_active_visible`` 会按"卡片不可见"把它收掉。
+        """
+        room = self._room_filter
+        show_all = room in ("", "*")
+        matched = 0
         for section in self._sections:
-            if section.view.room == room and (not home or section.view.home == home) and section.isVisible():
-                y = section.mapTo(self._root, QPoint(0, 0)).y()
-                bar.setValue(max(0, y - 10))
-                return
+            keep = show_all or section.view.room == room
+            if keep:
+                matched += 1
+            section.setVisible(keep)
+        if not show_all and not matched:
+            # 目标房间已经不在了（房间被删 / id 对不上）：退回全部，别留一屏空白
+            self._room_filter = "*"
+            for section in self._sections:
+                section.setVisible(True)
+        self._relayout()
+        self._check_active_visible()
 
     def set_home(self, home: str) -> None:
         changed = home != self._home
         self._home = home
+        if changed:
+            # 换家庭 = 换一批房间：旧筛选 id 在这里毫无意义（主窗口随后也会把
+            # 侧栏高亮回"全部设备"），继续用只会筛出一面空墙。
+            self._room_filter = "*"
         self.build()
         if changed:
             self.verticalScrollBar().setValue(0)
