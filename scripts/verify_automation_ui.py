@@ -1933,6 +1933,60 @@ check("恢复是幂等的（closeEvent 补一次也不炸）",
       (ed2._restore_hotkeys(), saved.id not in service2.paused_rules)[1],
       str(service2.paused_rules))
 
+# 用户 12-10 报：裸 PgUp 录不到，Ctrl+PgUp 能录到，手动选键里能选到 PgUp。
+# 真因不是映射表——键帽以前是普通 QPushButton，只认空格 / 回车，其余键 ignore
+# 冒泡；键帽又在 QScrollArea 里，PageUp / PageDown / Home / End / 方向键到那儿
+# 就被当"翻页"吃掉，永远到不了对话框的 keyPressEvent（带修饰键的翻页滚动区不认，
+# 所以 Ctrl+PgUp 反而能到）。现在录制时由键帽自己吃下所有按键。
+print("\n--- 键帽录制：裸 PgUp / 空格不能被外层控件吃掉（12-10） ---", flush=True)
+keys_svc = FakeService(_TMP / "keycap-rules.json")
+kdlg = A.AutomationDialog(keys_svc, theme.LIGHT)
+kdlg._add_trigger()
+krow = kdlg._trigger_rows[0]
+krow.kind.setCurrentIndex(krow.kind.findData("keyboard"))
+
+
+def rec(key, mods=Qt.NoModifier):
+    """点键帽进入录制，再敲一个键（真实路径：QTest 把事件发给键帽）。
+
+    上一轮如果没录进去（实现回退时就会），这里**不能**再 toggle——那会把录制关掉，
+    后面的用例全跟着错位，反向验证只会看到一条 FAIL 然后断言中断。
+    """
+    if kdlg._recording_row is not krow:
+        kdlg._toggle_record(krow)
+    QTest.keyClick(krow.keycap, key, mods)
+
+
+rec(Qt.Key_PageUp)
+check("裸 PgUp 能录到（以前被滚动区当翻页吃掉）",
+      kdlg._recording_row is None and krow.value().keys == "PageUp",
+      f"{krow.value().keys!r} recording={kdlg._recording_row}")
+rec(Qt.Key_PageDown)
+check("裸 PgDown 同理", krow.value().keys == "PageDown", krow.value().keys)
+rec(Qt.Key_Home)
+check("Home 同理（滚动区也吃它）", krow.value().keys == "Home", krow.value().keys)
+rec(Qt.Key_Space)
+check("空格不再被键帽当\"点击\"取消录制", krow.value().keys == "Space",
+      krow.value().keys)
+rec(Qt.Key_PageUp, Qt.ControlModifier)
+check("Ctrl+PgUp 仍然能录（原本就通的路不许回退）",
+      krow.value().keys == "Ctrl+PageUp", krow.value().keys)
+
+# 只按下修饰键：真实录「Ctrl+PgUp」时第一个到达的是 Ctrl 的 KeyPress，
+# 以前会闪一句"这个键不支持录制"。
+kdlg._toggle_record(krow)
+QTest.keyClick(krow.keycap, Qt.Key_Control)
+check("只按修饰键不亮红字、也不退出录制",
+      kdlg._recording_row is krow and kdlg.error_label.text() == "",
+      f"recording={kdlg._recording_row} error={kdlg.error_label.text()!r}")
+kdlg._toggle_record(krow)   # 收工，别把录制态留到后面的用例
+check("点键帽可以再退出录制", kdlg._recording_row is None and krow.keycap.hook is None)
+krow.keycap.click()
+check("没在录制时键帽还是普通按钮（点一下就进录制）",
+      kdlg._recording_row is krow)
+kdlg._toggle_record(krow)
+kdlg.done(0)
+
 # 编辑页那一格只回答"这个键能不能存"，**与规则启停无关**（用户 11-17 定：键是分配
 # 给一条规则的，停用的也占着）。以前这里有「保存后注册」「规则已停用，启用后注册」
 # 两种解释，现在都不需要了——停用的规则照样能把键占住、照样要判冲突。

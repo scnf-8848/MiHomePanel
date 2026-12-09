@@ -1310,6 +1310,34 @@ action"。
 - 录制态 `reject()` 只取消录制；`dirty` 时关窗弹「保存并关闭 / 直接关闭」。
   新建草稿没点保存不会 `add` 进 `RuleSet`，直接取消不落盘。
 
+#### 录制：按键必须由键帽自己吃下（2026-12-10）
+
+用户报「点键帽后裸 PgUp 录不到，Ctrl+PgUp 反而能录到，手动选键里能选到 PgUp」。
+
+映射表没问题（`_SPECIAL_KEYS` 里 `Qt.Key_PageUp → 0x21` 一直在，手动选键走的是
+`key_choices()`，所以两条路径不同命）。真因是**事件冒泡被中间层截了**：
+
+- 键帽以前是普通 `QPushButton`，它只把空格 / 回车当"点击"，其余 `KeyPress` 一律
+  `ignore()` 往上冒；
+- 键帽在 `QScrollArea` 里（`self.area`），`PageUp / PageDown / Home / End / 方向键`
+  一到滚动区就被当"翻页 / 滚轮"吃掉并 `accept()`，永远到不了对话框的 `keyPressEvent`；
+- **带修饰键的翻页滚动区不认**（Qt 只在无修饰时做键盘滚动），所以 `Ctrl+PgUp` 能穿过去
+  ——这就是"组合键行、单键不行"的全部原因；
+- 空格 / 回车更糟：键帽先当点击，把录制**取消**了；Tab 会去走焦点链。
+
+修法：`_Keycap(QPushButton)` 在录制期间挂 `hook`（由 `TriggerRow.set_recording` 装），
+`keyPressEvent` 直接把事件交给 `AutomationDialog._record_key()` 并 `accept()`；没在录制
+时 `hook is None`，保持普通按钮行为（点一下进录制）。对话框的 `keyPressEvent` 保留，
+作为"录制中焦点被点到别的控件"时的兜底，两者走同一个 `_record_key`。
+
+顺手补一条：只按下修饰键（Ctrl / Shift / Alt / Win）不算组合，直接吞掉不报错——
+真实录 `Ctrl+PgUp` 时第一个到达的是 `Ctrl` 的 `KeyPress`，以前会闪一句
+「这个键不支持录制」。
+
+门禁 `verify_automation_ui.py` 新增 6 条（裸 PgUp / PgDown / Home / 空格 / Ctrl+PgUp
+回归 / 修饰键不报错 / 键帽恢复成普通按钮）。反向验证：把 `_Keycap.keyPressEvent`
+改回 `super()`，三条立刻 FAIL（PgUp、PgDown、空格），恢复后 625 项全过。
+
 ### 验证与预览
 
 `scripts/verify_automation_rules.py`（**353 项**，纯逻辑；`outcome_tone` 三档语义、

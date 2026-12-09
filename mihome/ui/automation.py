@@ -350,6 +350,37 @@ def _icon_button(text: str, tip: str, parent: QWidget) -> QPushButton:
 # 触发行 / 条件行 / 动作行
 # ---------------------------------------------------------------------------
 
+class _Keycap(QPushButton):
+    """键帽：录制时**自己**接住所有按键，不让它们冒泡。
+
+    ``QPushButton`` 只认空格 / 回车（当作点击），其余键一律 ``ignore()`` 冒泡给父级。
+    而键帽在 ``QScrollArea`` 里，PageUp / PageDown / Home / End / 方向键一到滚动区就被
+    当成"翻页 / 滚轮"吃掉，永远到不了对话框的 ``keyPressEvent``。真机症状因此长这样：
+
+    ==================  ==========================  ============================
+    裸 PgUp             滚动区翻一页                  录不到（用户 12-10 报的就是它）
+    Ctrl+PgUp           滚动区不认带修饰键的翻页      能录到
+    空格 / 回车         键帽当"点击"                  直接取消录制，也录不到
+    Tab                 焦点链接手                    焦点跑掉
+    ==================  ==========================  ============================
+
+    所以录制期间挂一个 ``hook``，所有 ``KeyPress`` 交给对话框判定后 ``accept()``；
+    没在录制（``hook is None``）时保持普通按钮的行为，点一下还能进入录制。
+    """
+
+    def __init__(self, text: str, parent: QWidget) -> None:
+        super().__init__(text, parent)
+        #: 录制时由对话框挂上；``None`` = 普通按钮。
+        self.hook: Callable[[QKeyEvent], None] | None = None
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self.hook is None:
+            super().keyPressEvent(event)
+            return
+        self.hook(event)
+        event.accept()
+
+
 class TriggerRow(QWidget):
     """一行触发 = 类型下拉 + 参数（键帽 / 程序名）+ 行内结论 + 删除。
 
@@ -366,6 +397,7 @@ class TriggerRow(QWidget):
                  on_record: Callable[[TriggerRow], None],
                  on_owner: Callable[[str], str] | None = None,
                  on_dup: Callable[[str], bool] | None = None,
+                 on_key: Callable[[TriggerRow, QKeyEvent], None] | None = None,
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._p = palette
@@ -379,6 +411,8 @@ class TriggerRow(QWidget):
         self._dup = on_dup or (lambda _keys: False)
         #: 试注册探测的结果，按组合缓存：改一次键只碰一次系统 API。
         self._probed: dict[str, str] = {}
+        #: 录制期间键帽接住的按键交给对话框（见 ``_Keycap``）。
+        self._on_key = on_key or (lambda _row, _event: None)
         self._loading = True
         self._show_missing = False
         self._keys_value = trig.keys
@@ -418,7 +452,7 @@ class TriggerRow(QWidget):
             "可执行文件名，大小写和 .exe 都随意；粘完整路径（含引号）也认。\n"
             "任务管理器 → 详细信息 → 右键程序 →「打开文件所在位置」抄文件名即可。")
 
-        self.keycap = QPushButton("未设置", line)
+        self.keycap = _Keycap("未设置", line)
         self.keycap.setObjectName("Keycap")
         self.keycap.setCursor(Qt.PointingHandCursor)
         self.keycap.clicked.connect(lambda: self._on_record(self))
@@ -534,6 +568,11 @@ class TriggerRow(QWidget):
         self.keycap.setText("请按下组合键…" if on else (self._keys_value or "未设置"))
         self.keycap.style().unpolish(self.keycap)
         self.keycap.style().polish(self.keycap)
+        # 录制期间按键**必须**由键帽自己吃下：裸 PgUp 会被外层滚动区当翻页、
+        # 空格 / 回车会被当点击（见 ``_Keycap``）。
+        self.keycap.hook = (
+            (lambda event: self._on_key(self, event)) if on else None
+        )
         if on:
             self.keycap.setFocus()
 
@@ -2419,7 +2458,8 @@ class AutomationDialog(QDialog):
         """
         row = TriggerRow(trig or Trigger("", ""), self._p, self.service,
                          self._mark_dirty, self._remove_trigger, self._toggle_record,
-                         self._owner_note, self._dup_note, self.trigger_box)
+                         self._owner_note, self._dup_note, self._record_key,
+                         parent=self.trigger_box)
         self.trigger_layout.addWidget(row)
         self._trigger_rows.append(row)
         self._sync_trigger_empty()
@@ -2467,13 +2507,29 @@ class AutomationDialog(QDialog):
 
     # -- 快捷键 ----------------------------------------------------------
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        row = self._recording_row
-        if row is None:
+        if self._recording_row is None:
             super().keyPressEvent(event)
+            return
+        self._record_key(self._recording_row, event)
+
+    def _record_key(self, row: TriggerRow, event: QKeyEvent) -> None:
+        """录制判定。
+
+        两个入口：键帽自己转上来的（``_Keycap`` 的 hook，覆盖裸 PgUp / 空格这类会被
+        外层控件吃掉的键），以及对话框自己的 ``keyPressEvent``（录制中焦点被点到别的
+        控件上时的兜底）。
+        """
+        if row is not self._recording_row:
             return
         if event.key() == Qt.Key_Escape:
             self._recording_row = None
             row.set_recording(False)
+            event.accept()
+            return
+        # 只按下修饰键（Ctrl / Shift / Alt / Win）不算组合，不该亮红字：真实录
+        # 「Ctrl+PgUp」时第一个到达的就是 Ctrl 的 KeyPress，报错会闪一下。
+        if event.key() in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt,
+                           Qt.Key_Meta, Qt.Key_AltGr):
             event.accept()
             return
         vk = _qt_key_to_vk(event.key())
