@@ -46,6 +46,34 @@ CATEGORY_TEXT: dict[str, TextLayer] = {
         ),
         note="门锁状态机写法太长，反锁/童锁是关键信息，压成 4 个字",
     ),
+    # 灯厂商的"高阶功能 → 高级设置"（``advanced-settings``）是一串英文指令，最短的
+    # 也有 19 个字符（``Enable Biorhythm2.0``），最长 38（
+    # ``Disable Wall Switch Toggle Light State``）：界面上只能看到 ``Enable Biorhy…``，
+    # 一个都认不出来。这批词只在灯上出现（2026-12-10 新装的 mxsw 吸顶灯实测），
+    # 所以放品类层，key 带上属性名 ``advanced-settings``，不去占全局词表。
+    "light": TextLayer(
+        enums=(
+            ("advanced-settings", "Stop Dimming", "停止调光"),
+            ("advanced-settings", "Enable Smart Night Light", "开智能夜灯"),
+            ("advanced-settings", "Disable Smart Night Light", "关智能夜灯"),
+            ("advanced-settings", "Enable Biorhythm2.0", "开节律2.0"),
+            ("advanced-settings", "Disable Biorhythm2.0", "关节律2.0"),
+            ("advanced-settings", "Enable Quick On Off Switch", "开快速开关"),
+            ("advanced-settings", "Disable Quick On Off Switch", "关快速开关"),
+            ("advanced-settings", "Enable Wall Switch Toggle Light State", "开墙壁开关联动"),
+            ("advanced-settings", "Disable Wall Switch Toggle Light State", "关墙壁开关联动"),
+            ("advanced-settings", "Power On State Set To Turn On Light", "上电开灯"),
+            ("advanced-settings", "Power On State Set To Turn Off Light", "上电关灯"),
+            ("advanced-settings", "Power On State Set To Memory", "上电记忆"),
+            ("advanced-settings", "Light On State Set To Before Off State", "开灯回断电前"),
+            ("advanced-settings", "Light On State Set To Default State", "开灯回默认"),
+            ("advanced-settings", "Reset All Parameters", "恢复默认参数"),
+            # 同一个"上报状态获取"属性（URN 名就叫 ``get``）里混着两个英文模式名
+            ("get", "Rhythm", "节律"),
+            ("get", "Beat Of Breath", "呼吸节拍"),
+        ),
+        note="灯的私有『高级设置』指令只有英文且极长，按属性名收在品类层",
+    ),
 }
 
 for _category, _layer in CATEGORY_TEXT.items():

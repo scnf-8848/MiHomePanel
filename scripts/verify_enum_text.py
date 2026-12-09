@@ -144,6 +144,9 @@ def main() -> int:
     check("多余空白不影响（Ac  Mode  With Outlet）", enum_short("Ac  Mode  With Outlet"), "有出风口")
     check("off 小写", enum_short("off"), "关")
     check("null 与 None 都是「无」", (enum_short("null"), enum_short("None")), ("无", "无"))
+    # 存在传感器的三态：英文只出现在新装的控制面板上，含义由属性注释（0为无人）定
+    check("Moveless → 有人·静止", enum_short("Moveless"), "有人·静止")
+    check("In Movement → 有人·活动", enum_short("In Movement"), "有人·活动")
 
     section(3, "属性级覆盖：键是 URN 名，不是中文 comment")
     check("Dry@空调 mode → 除湿", enum_short("Dry", "mode", category="air-conditioner"), "除湿")
@@ -207,6 +210,31 @@ def main() -> int:
         enum_short("门未关（门超时未关）", "door-state", category="oven"),
     )
     check("品类对上了才生效", enum_short("门未关（门超时未关）", "door-state", category="lock"), "门未关")
+
+    # 12-10 新装的一批灯/面板/开关：灯的"高阶功能 → 高级设置"是 15 条英文指令，
+    # 一条比一条长；存在传感器的两档状态在控制面板上也写的英文。
+    long_light = "Disable Wall Switch Toggle Light State"
+    check(
+        "灯的高级设置：38 字的英文指令收成 5 个字",
+        enum_short(long_light, "advanced-settings", category="light"),
+        "关墙壁开关联动",
+    )
+    check(
+        "灯的高级设置只在灯上生效（别的品类保留原文，截断到 14 字）",
+        enum_short(long_light, "advanced-settings", category="switch"),
+        "Disable Wal…",
+    )
+    check(
+        "同一个词换到别的属性就不走这条覆盖",
+        enum_short("Stop Dimming", "mode", category="light"),
+        "Stop Dimming",
+    )
+    check(
+        "灯的上报状态：Rhythm / Beat Of Breath",
+        (enum_short("Rhythm", "get", category="light"),
+         enum_short("Beat Of Breath", "get", category="light")),
+        ("节律", "呼吸节拍"),
+    )
 
     section(6, "三层优先级：型号 > 类别 > 全局；层内属性级 > 裸词")
     probe_raw = {
@@ -349,6 +377,11 @@ def main() -> int:
     check("Area 5", enum_short("Area 5"), "区域5")
     check("Area3（无空格）", enum_short("Area3"), "区域3")
     check("Room1", enum_short("Room1"), "房间1")
+    # 屏显开关的屏保时间："Min" 后缀是分钟，写全比原样英文好读
+    check("1 Min", enum_short("1 Min"), "1 分钟")
+    check("30 Min", enum_short("30 Min"), "30 分钟")
+    check("Minutes 也认", enum_short("5 Minutes"), "5 分钟")
+    check("带数字但不是时间的不误伤", enum_short("Min 3"), "Min 3")
 
     section(8, "兜底：不认识就不猜")
     check("空串", enum_short(""), "")
@@ -369,6 +402,9 @@ def main() -> int:
     section(10, "属性名")
     check("英文属性名转中文", prop_short("Abnormal Condition"), "异常情况")
     check("大小写归一", prop_short("battery"), "电量")
+    # 两台上周新装的设备把自己的私有属性名写成英文缩写
+    check("chirp → 提示音（存在传感器的鸣叫参数）", prop_short("chirp"), "提示音")
+    check("np → 兼容模式（compat-mode 的云端注释只有两个字母）", prop_short("np"), "兼容模式")
     check("中文属性名原样（长也不切）", prop_short("内屏显示视频位置(7档)"), "内屏显示视频位置(7档)")
     check("表外英文短词原样", prop_short("a"), "a")
     check("空串", prop_short(""), "")

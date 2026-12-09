@@ -189,6 +189,10 @@ ENUM_ALIAS: dict[str, str] = {
     "Radar-and-Pir": "雷达+红外",
     "Radar-and-Pir-High-Performance": "雷达+红外·高灵敏",
     "Radar-and-Pir-Standard": "雷达+红外·标准",
+    # 存在传感器的三态：0 无人 / 1 有人但不动 / 2 有人且在动（12-10 新装的控制面板
+    # 用英文写这两档，属性 comment 里那句"0为无人，非0为有人"才是判据）
+    "Moveless": "有人·静止",
+    "In Movement": "有人·活动",
     "One Region": "单区域",
     "Two Region": "双区域",
     "Three Region": "三区域",
@@ -407,6 +411,10 @@ PROP_ALIAS: dict[str, str] = {
     "Audio Id": "语音编号",
     "Ac Ctrl Library": "空调码库",
     "Ac Ctrl Library Crc32": "码库校验",
+    # 屏显开关（linp-e5dbw1）的"屏保时间参数"在云端是纯数字 ID，枚举文案又只有英文
+    # ``chirp`` / ``np``（存在传感器 linp-es4b 的两个私有属性）。都不改语义，只换行名。
+    "chirp": "提示音",
+    "np": "兼容模式",
 }
 
 # ---------------------------------------------------------------------------
@@ -419,6 +427,8 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^([A-Z]{1,3}\d*(?:\.\d+)?)\s+CLEAR$"), r"\1 已解除"),
     # AI 抗干扰 / 风机档位：Level1…Level8、Lever0…Lever9（云端把 Level 拼成了 Lever）
     (re.compile(r"^Leve[lr]\s*(\d+)$"), r"\1 档"),
+    # 屏显开关的屏保时间只有分钟档："1 Min" / "5 Min" / "30 Min"
+    (re.compile(r"^(\d+)\s*(?:min|mins|minute|minutes)$", re.I), r"\1 分钟"),
     # 内屏显示区域 / 房间面积
     (re.compile(r"^Area\s*(\d+)$"), r"区域\1"),
     (re.compile(r"^Room\s*(\d+)$"), r"房间\1"),
