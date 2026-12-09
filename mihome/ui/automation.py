@@ -366,6 +366,9 @@ class _Keycap(QPushButton):
 
     所以录制期间挂一个 ``hook``，所有 ``KeyPress`` 交给对话框判定后 ``accept()``；
     没在录制（``hook is None``）时保持普通按钮的行为，点一下还能进入录制。
+
+    鼠标**不走** ``hook``（那是 ``KeyPress`` 专属）：录制中再点一下键帽 = 普通
+    ``clicked`` → ``_toggle_record`` 走"同一行"分支 → 取消录制，见那里的说明。
     """
 
     def __init__(self, text: str, parent: QWidget) -> None:
@@ -455,6 +458,9 @@ class TriggerRow(QWidget):
         self.keycap = _Keycap("未设置", line)
         self.keycap.setObjectName("Keycap")
         self.keycap.setCursor(Qt.PointingHandCursor)
+        self.keycap.setToolTip(
+            "点一下开始录制：单键（F7 / PgUp / 空格）和组合键都可以。\n"
+            "录制中再点一下这里（或按 Esc）取消录制。")
         self.keycap.clicked.connect(lambda: self._on_record(self))
 
         self.status = QLabel("", line)
@@ -481,7 +487,7 @@ class TriggerRow(QWidget):
         mcol = QVBoxLayout(self.manual_box)
         mcol.setContentsMargins(_ROW_INDENT, 0, 0, 0)
         mcol.setSpacing(4)
-        self.manual_toggle = QPushButton("或手动选键（组合键录不到时展开）", self.manual_box)
+        self.manual_toggle = QPushButton("或手动选键（录不到时展开）", self.manual_box)
         self.manual_toggle.setObjectName("Disclosure")
         self.manual_toggle.setCheckable(True)
         self.manual_toggle.setChecked(False)
@@ -565,9 +571,14 @@ class TriggerRow(QWidget):
 
     def set_recording(self, on: bool) -> None:
         self.keycap.setProperty("recording", "true" if on else "false")
-        self.keycap.setText("请按下组合键…" if on else (self._keys_value or "未设置"))
+        # 文案只说"快捷键"：单键（PgUp / F7 / 空格）和组合键是同一条路，写"组合键"
+        # 会让人以为必须带修饰键（用户 12-10 指出）。
+        self.keycap.setText("请按快捷键…" if on else (self._keys_value or "未设置"))
         self.keycap.style().unpolish(self.keycap)
         self.keycap.style().polish(self.keycap)
+        # 右侧那格平时报"能不能存"，录制期间换成"怎么退出"——点键帽取消是这一版
+        # 新增的显式出口（以前只能按 Esc，鼠标用户只能靠猜）。
+        self.refresh_status()
         # 录制期间按键**必须**由键帽自己吃下：裸 PgUp 会被外层滚动区当翻页、
         # 空格 / 回车会被当点击（见 ``_Keycap``）。
         self.keycap.hook = (
@@ -671,6 +682,15 @@ class TriggerRow(QWidget):
         不需要键的类型（"本程序启动时"）在这里补一句"什么时候响"——这一格同时也是
         行里的弹性空间，空着会让整行塌下去（见 ``_sync_visibility``）。
         """
+        # 录制中这一格改报"怎么退出"：此时"能不能存"还没意义（键还没录到），而
+        # "再点一下键帽 / 按 Esc 取消"是用户唯一能看到的出口说明。
+        if self.keycap.property("recording") == "true":
+            self.status.setText("录制中…按 Esc 或再点键帽取消")
+            self.status.setToolTip("")
+            self.status.setObjectName("RegOff")
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
+            return
         tone, text = self.status_state()
         if not text:
             spec = TRIGGER_SPECS.get(self._kind_key())
@@ -683,7 +703,7 @@ class TriggerRow(QWidget):
         self.status.setText(text)
         if tone == "Warn":
             self.status.setToolTip(
-                "快捷键是全局唯一的：一个组合只分配给一条规则（停用的也算占着），"
+                "快捷键是全局唯一的：一个键（或组合）只分配给一条规则（停用的也算占着），"
                 "也不能和别的程序抢。改掉它或者删掉占着它的那条规则。")
         elif tone == "Ok":
             self.status.setToolTip(
@@ -2492,7 +2512,12 @@ class AutomationDialog(QDialog):
         self.trigger_empty.setVisible(not self._trigger_rows)
 
     def _toggle_record(self, row: TriggerRow) -> None:
-        """录制只针对某一行：点哪行的键帽就录哪行，别的行先收工。"""
+        """录制只针对某一行：点哪行的键帽就录哪行，别的行先收工。
+
+        **再点一次同一顶键帽 = 取消**（用户 12-10 要的鼠标出口；以前只能按 Esc）。
+        取消时顺手把录制期留下的红字清掉——"这个键不支持录制"是录制的结论，录制
+        结束了还挂着会让人以为存不进去。
+        """
         if row not in self._trigger_rows:
             return
         if self._recording_row is not None and self._recording_row is not row:
@@ -2500,6 +2525,7 @@ class AutomationDialog(QDialog):
         if self._recording_row is row:
             self._recording_row = None
             row.set_recording(False)
+            self._set_error("")
             return
         self._recording_row = row
         row.set_recording(True)

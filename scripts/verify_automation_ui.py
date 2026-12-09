@@ -1985,6 +1985,32 @@ krow.keycap.click()
 check("没在录制时键帽还是普通按钮（点一下就进录制）",
       kdlg._recording_row is krow)
 kdlg._toggle_record(krow)
+
+# 用户 12-10 第二条：录制中再点一次键帽就该取消（鼠标出口），文案也别再说
+# "组合键"——单键（F7 / PgUp / 空格）和组合键走的是同一条路。
+print("\n--- 键帽：录制态再点一次 = 取消，文案不说「组合键」（12-10） ---", flush=True)
+kdlg._toggle_record(krow)
+check("录制中文案只说快捷键",
+      krow.keycap.text() == "请按快捷键…", krow.keycap.text())
+check("录制中右侧那格改成「怎么退出」",
+      krow.status.text() == "录制中…按 Esc 或再点键帽取消", krow.status.text())
+QTest.mouseClick(krow.keycap, Qt.LeftButton)   # 真实鼠标路径，不走 _toggle_record
+check("鼠标再点一次键帽就取消录制",
+      kdlg._recording_row is None and krow.keycap.hook is None,
+      f"recording={kdlg._recording_row}")
+check("取消后右侧回到键的状态（不是一直挂着录制提示）",
+      krow.status.text() == "可以注册", krow.status.text())
+check("取消不改已经录好的键", krow.value().keys == "Ctrl+PageUp", krow.value().keys)
+# 录制失败留下的红字也是"录制的结论"：退出录制后还挂着，用户会以为存不进去
+kdlg._toggle_record(krow)
+QTest.keyClick(krow.keycap, Qt.Key_Comma)     # 映射表里没有这个键
+check("录不进来的键先亮红字",
+      kdlg._recording_row is krow and "不支持录制" in kdlg.error_label.text(),
+      kdlg.error_label.text())
+QTest.mouseClick(krow.keycap, Qt.LeftButton)
+check("点键帽取消时把录制期的红字一起清掉",
+      kdlg._recording_row is None and kdlg.error_label.text() == "",
+      f"recording={kdlg._recording_row} error={kdlg.error_label.text()!r}")
 kdlg.done(0)
 
 # 编辑页那一格只回答"这个键能不能存"，**与规则启停无关**（用户 11-17 定：键是分配
