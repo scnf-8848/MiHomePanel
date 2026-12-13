@@ -1283,12 +1283,18 @@ def main() -> int:
     page5.resize(980, 620)
     page5.show()
     app.processEvents()
-    # 页头多了一个按钮，必须和右上角两个下拉同高同中线：行高由下拉决定，
-    # 按钮差 1px 三个控件的中线就错开（标题那条线也会跟着看着歪）
-    btn, combo = page5.btn_history, page5.cb_style
-    check("页头「消耗历史」和「卡片样式」下拉同高同中线",
-          (btn.height(), btn.mapTo(page5, btn.rect().center()).y()),
-          (combo.height(), combo.mapTo(page5, combo.rect().center()).y()))
+    # 「消耗历史」在右下角「＋ 添加设备」的左边（2026-12-13 用户要求挪位）：
+    # 两个都是整页级动作，同一条线、同高、同中线。页头那行只留"这页怎么读"的
+    # 视图设置（卡片样式 / 排序）
+    hist_btn, add_btn = page5.btn_history, page5.btn_add
+    check("「消耗历史」在「＋ 添加设备」左侧",
+          hist_btn.mapTo(page5, hist_btn.rect().center()).x()
+          < add_btn.mapTo(page5, add_btn.rect().center()).x(), True)
+    check("底部两个按钮同高同中线",
+          (hist_btn.height(), hist_btn.mapTo(page5, hist_btn.rect().center()).y()),
+          (add_btn.height(), add_btn.mapTo(page5, add_btn.rect().center()).y()))
+    check("「消耗历史」已离开页头（在页面下四分之一）",
+          hist_btn.mapTo(page5, hist_btn.rect().center()).y() > page5.height() * 0.75, True)
     page5.record_history()
     saved = hist.load()
     check("数值项记了今天一条（15%）",

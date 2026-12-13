@@ -148,13 +148,15 @@ def _qss(p: theme.Palette) -> str:
     }}
     QPushButton#Primary:hover {{ background: {theme.blend(theme.ACCENT_GREEN, "#FFFFFF", 0.12)}; }}
     QPushButton#Primary:pressed {{ background: {theme.blend(theme.ACCENT_GREEN, p.bg, 0.18)}; }}
-    /* 页头的小按钮要和右上角两个下拉**同高同底色**（实测下拉 30 = 内容 28 +
-       上下 1px 描边；按钮照抄这一档）：高度差 3px 会让行里三个控件的中线错开
-       1px，底色透明则看不出这里能点（``verify_consumables.py`` 第 12 组钉住） */
+    /* 「消耗历史」现在和「＋ 添加设备」并排（2026-12-13 用户要求）：两者**同高**
+       ——「Primary」是 min-height 32 且没有描边，这一档 30 + 上下 1px 描边 = 32。
+       差 2px 时布局虽然会各自居中、中线仍对齐，但两个圆角框一高一矮很显眼
+       （``verify_consumables.py`` 第 12 组钉住）。底色改成字段色：透明底在
+       深色主题下看着像一句说明文字，不像按钮 */
     QPushButton#Tool {{
         background: {theme.field_bg(p)}; color: {p.text_soft};
         border: 1px solid {theme.field_border(p)}; border-radius: 9px;
-        padding: 0 14px; min-height: 28px; font-size: 12px;
+        padding: 0 14px; min-height: 30px; font-size: 12px;
     }}
     QPushButton#Tool:hover {{
         color: {p.text};
@@ -698,15 +700,6 @@ class ConsumablesPage(QWidget):
         trow.addWidget(self.lbl_hint)
         head.addWidget(title_row, 0, Qt.AlignTop)
         head.addStretch(1)
-        # 「消耗历史」入口放页头而不是卡片上：曲线要的横轴比一张卡宽得多，且这里
-        # 一次能切全部监控项（卡片墙是"现在还剩多少"，历史是"掉得多快"，两件事）。
-        self.btn_history = QPushButton("消耗历史", self)
-        self.btn_history.setObjectName("Tool")
-        self.btn_history.setCursor(Qt.PointingHandCursor)
-        self.btn_history.setToolTip("每天记一条读数，看这条耗材掉得多快")
-        self.btn_history.clicked.connect(self.open_history)
-        # 不带对齐参数：和两个下拉一样由布局垂直居中（带 AlignVCenter 会差 1px）
-        head.addWidget(self.btn_history)
         # 卡片样式是**整页一个**（2026-11-18 用户定）：它表达"这页怎么读"，
         # 不是某条监控项的属性，所以不放进配置弹窗、不给每条各设一次。
         lbl_style = QLabel("卡片样式", self)
@@ -750,8 +743,22 @@ class ConsumablesPage(QWidget):
         self._empty.setAlignment(Qt.AlignCenter)
         col.addWidget(self._empty, 1)
 
+        # 底部右下：两个**整页级**动作并排（2026-12-13 用户要求把「消耗历史」
+        # 挪到「＋ 添加设备」左侧）。为什么不放卡片上：曲线要的横轴比一张卡宽
+        # 得多，且这里一次能切全部监控项（卡片墙答"现在还剩多少"，历史答
+        # "掉得多快"，两件事）。为什么离开页头：页头那行是"这页怎么读"的
+        # 视图设置（样式 / 排序），读历史是动作，和「添加设备」同类。
         foot = QHBoxLayout()
+        foot.setSpacing(10)
         foot.addStretch(1)
+        self.btn_history = QPushButton("消耗历史", self)
+        self.btn_history.setObjectName("Tool")
+        self.btn_history.setCursor(Qt.PointingHandCursor)
+        self.btn_history.setToolTip("每天记一条读数，看这条耗材掉得多快")
+        self.btn_history.clicked.connect(self.open_history)
+        # 不带对齐参数：和「＋ 添加设备」一样由布局垂直居中（带 AlignVCenter
+        # 会和它差 1px，两者中线就错开）
+        foot.addWidget(self.btn_history)
         self.btn_add = QPushButton("＋ 添加设备", self)
         self.btn_add.setObjectName("Primary")
         self.btn_add.setCursor(Qt.PointingHandCursor)
