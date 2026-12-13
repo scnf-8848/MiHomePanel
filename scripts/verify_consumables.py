@@ -3,7 +3,7 @@
 
 跑法：``.venv/Scripts/python.exe -X utf8 scripts/verify_consumables.py``
 
-分十组，钉住那些"改一眼看不出来、以后会悄悄退化"的约束：
+分十二组，钉住那些"改一眼看不出来、以后会悄悄退化"的约束：
 
 1. **模型**——阈值含等于、两档填反自动换位、只开一档、读不到数值时不参与变色；
 2. **落盘**——同属性去重、改标签不换位置、拖拽移动、排序方式落盘、坏条目丢弃；
@@ -17,7 +17,10 @@
 7. **设备树**——家庭 → 房间 → 设备的层级、过滤、只选设备；
 8. **空卡与按家庭**——空卡不计数不进轮询、当前家庭过滤；
 9. **属性可改与重名**——挑错能改、同名属性靠服务注释分开；
-10. **离线读数时间**——只在离线设备上标、一天以上换警示色、没时间戳不写。
+10. **离线读数时间**——只在离线设备上标、一天以上换警示色、没时间戳不写；
+11. **云端台账**——``prop`` 拆地址、阈值分百分比 / 档位、点一条落卡；
+12. **消耗历史**——一天一条（取当天第一次）、跨天追加、按日期裁剪、离线不记；
+    窗里左列能切、折线按天、档位项只列表格。
 
 中文在 offscreen 平台渲染成豆腐块，所以这里量几何与像素，不读文字。
 """
@@ -32,9 +35,14 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+#: 数据目录先隔离：从 2026-12-13 起，耗材页每次刷新都会往 ``<data>/`` 写消耗历史
+#: （每天一条）。不隔离的话跑一次验证就往用户的真数据里塞一天的记录。
+_TMP = Path(tempfile.mkdtemp(prefix="mihome-cons-"))
+os.environ["MIHOME_DATA_DIR"] = str(_TMP / "data")
 
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
+from mihome.core import consumable_history as hist  # noqa: E402
 from mihome.core import consumables as model  # noqa: E402
 from mihome.core.api import HomeNode, PropRef, RoomNode, Topology  # noqa: E402
 from mihome.core.consumables import Consumable  # noqa: E402
@@ -48,6 +56,10 @@ from mihome.core.store import (  # noqa: E402
 )
 from mihome.core.tree import DeviceNode  # noqa: E402
 from mihome.ui import theme  # noqa: E402
+from mihome.ui.consumable_history import (  # noqa: E402
+    EMPTY_HINT,
+    ConsumableHistoryDialog,
+)
 from mihome.ui.consumables_page import (  # noqa: E402
     BAR_BOTTOM,
     BAR_H,
@@ -1211,6 +1223,153 @@ def main() -> int:
           [b for b in dlg5.findChildren(QPushButton)
            if b.objectName() == "Candidate"], [])
     dlg5.close()
+
+    print("\n12) 消耗历史：每天一条 / 只记在线 / 窗里能看")
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+    from PySide6.QtTest import QTest  # noqa: PLC0415
+    # 核心：一天只留**第一次**读到的值；跨天追加；日期回拨不乱序；按日期裁剪
+    items: dict[str, hist.Series] = {}
+    check("第一次记一条", hist.record(items, "d1:2.9", "2026-12-01", 78.0, "78%"), True)
+    check("同一天再记被忽略（一天只留第一条）",
+          hist.record(items, "d1:2.9", "2026-12-01", 70.0, "70%"), False)
+    check("当天留的仍是最早那条的值", items["d1:2.9"].points[0].percent, 78.0)
+    check("跨天追加", hist.record(items, "d1:2.9", "2026-12-02", 74.0, "74%"), True)
+    check("两天两条", [p.date for p in items["d1:2.9"].points],
+          ["2026-12-01", "2026-12-02"])
+    check("日均消耗（百分点 / 天）", round(hist.rate(items["d1:2.9"].points) or 0, 2), -4.0)
+    check("相邻两点的差", [d for _, d in hist.steps(items["d1:2.9"].points)], [None, -4.0])
+    check("日期比最后一条更早：插到中间，不覆盖也不挡路（系统时间回拨）",
+          (hist.record(items, "d1:2.9", "2026-12-04", 60.0, "60%"),
+           hist.record(items, "d1:2.9", "2026-12-03", 66.0, "66%"),
+           [p.date for p in items["d1:2.9"].points]),
+          (True, True, ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]))
+    check("近 2 天只取两天（含今天）",
+          [p.date for p in hist.window(items["d1:2.9"].points, 2, "2026-12-04")],
+          ["2026-12-03", "2026-12-04"])
+    check("全部 = 不裁", len(hist.window(items["d1:2.9"].points, None, "2026-12-04")), 4)
+    check("非法日期不记", hist.record(items, "d1:2.9", "12-05", 60.0, "60%"), False)
+    check("档位项：percent 留空、差恒为空",
+          (hist.record(items, "d2:6.1", "2026-12-01", None, "低"),
+           [(p.percent, p.text, d) for p, d in hist.steps(items["d2:6.1"].points)][0]),
+          (True, (None, "低", None)))
+
+    pruned: dict[str, hist.Series] = {}
+    for day, pct in (("2026-01-01", 90.0), ("2026-01-02", 80.0),
+                     ("2026-01-03", 70.0), ("2026-01-04", 60.0)):
+        hist.record(pruned, "k", day, pct, f"{pct:.0f}%", keep_days=3)
+    check("按日期裁：keep_days 含今天（只留最近 3 天）",
+          [p.date for p in pruned["k"].points],
+          ["2026-01-02", "2026-01-03", "2026-01-04"])
+
+    path = tmp / "hist.json"
+    check("落盘成功", hist.save(items, path), True)
+    back = hist.load(path)
+    check("读回来逐点一致",
+          [(p.date, p.percent, p.text) for p in back["d1:2.9"].points],
+          [(p.date, p.percent, p.text) for p in items["d1:2.9"].points])
+    check("空序列不落盘", (hist.save({"x": hist.Series("x")}, path), hist.load(path)), (True, {}))
+    bad_file = tmp / "hist-bad.json"
+    bad_file.write_text("{不是 json", encoding="utf-8")
+    check("坏文件当空历史，不抛异常", hist.load(bad_file), {})
+
+    # 页面：巡检一次 → 落一条；离线不记；同一天不重复
+    check("历史文件在 MIHOME_DATA_DIR 下（测试没碰真数据）",
+          str(hist.history_path()).startswith(str(_TMP)), True)
+    store5 = make_store(Path(tempfile.mkdtemp()))
+    store5.prefs.add_consumable(Consumable(did="d1", siid=2, piid=9, warn=20, crit=10))
+    store5.prefs.add_consumable(Consumable(did="d2", siid=6, piid=1, low=1))
+    page5 = ConsumablesPage(store5, theme.LIGHT)
+    page5._hist_timer.stop()  # noqa: SLF001 - 别让 10 分钟定时器在测试里插一脚
+    page5.resize(980, 620)
+    page5.show()
+    app.processEvents()
+    # 页头多了一个按钮，必须和右上角两个下拉同高同中线：行高由下拉决定，
+    # 按钮差 1px 三个控件的中线就错开（标题那条线也会跟着看着歪）
+    btn, combo = page5.btn_history, page5.cb_style
+    check("页头「消耗历史」和「卡片样式」下拉同高同中线",
+          (btn.height(), btn.mapTo(page5, btn.rect().center()).y()),
+          (combo.height(), combo.mapTo(page5, combo.rect().center()).y()))
+    page5.record_history()
+    saved = hist.load()
+    check("数值项记了今天一条（15%）",
+          [(p.percent, p.text) for p in saved["d1:2.9"].points], [(15.0, "15%")])
+    check("档位项只存档位文字，不编百分比",
+          [(p.percent, p.text) for p in saved["d2:6.1"].points], [(None, "低")])
+    page5.record_history()
+    check("同一天再巡检不会多记", len(hist.load()["d1:2.9"].points), 1)
+
+    # 离线设备当天不记：清空后把净化器标成离线，再巡检
+    page5._history.clear()  # noqa: SLF001
+    hist.save(page5._history)  # noqa: SLF001
+    store5.devices["d1"].node.online = False
+    page5.record_history()
+    check("离线设备不记（缓存里的旧值会画出一条假平线）",
+          sorted(hist.load()), ["d2:6.1"])
+    store5.devices["d1"].node.online = True
+    page5.record_history()      # 补回今天这条（上一步为了测离线清掉过）
+
+    # 历史窗：左列全部监控项、右边折线 + 明细、范围切换、档位项不画折线
+    series = hist.load()
+    for day, pct in (("2026-12-10", 42.0), ("2026-12-11", 36.0), ("2026-12-12", 24.0)):
+        hist.record(series, "d1:2.9", day, pct, f"{pct:.0f}%")
+    hist.save(series)
+    page5.refresh()
+    dlg = ConsumableHistoryDialog(theme.LIGHT, page5._rows)  # noqa: SLF001
+    dlg.resize(900, 620)
+    dlg.show()
+    app.processEvents()
+    check("左列列出全部监控项（空卡不算）", dlg.list.count(), len(page5._rows))  # noqa: SLF001
+    check("默认停在第一条", dlg._index, 0)  # noqa: SLF001
+    # 行序按"余量低者优先"：洗衣液（档位「低」）排在 15% 的滤芯前面，所以数值那条
+    # 要按 id 找下标，别假设第 0 / 1 行是谁
+    idx_filter = next(i for i, r in enumerate(page5._rows)  # noqa: SLF001
+                     if r.item.id == "d1:2.9")
+    idx_level = next(i for i, r in enumerate(page5._rows)  # noqa: SLF001
+                     if r.item.id == "d2:6.1")
+    dlg.list.setCurrentRow(idx_filter)
+    app.processEvents()
+    check("折线拿到 4 个点（含今天）", len(dlg.chart._points), 4)  # noqa: SLF001
+    check("明细表按时间倒序，最新在上",
+          [dlg.table.topLevelItem(i).text(0) for i in range(dlg.table.topLevelItemCount())],
+          ["12-13", "12-12", "12-11", "12-10"])
+    check("变化列是相对上一条的百分点",
+          [dlg.table.topLevelItem(i).text(2) for i in range(4)],
+          ["-9%", "-12%", "-6%", "—"])
+    check("读数列按档位着色（15% 已经低于 20% 的轻提醒线）",
+          dlg.table.topLevelItem(0).foreground(1).color().name().upper(),
+          theme.WARNING.upper())
+    image = dlg.chart.grab().toImage()
+    # 只有最近 4 天有数据，而横轴按"近 30 天"铺开——线本来就只占右边一小段，
+    # 所以这里只断言"画出来了"，不按长度算（长线由折线自身的几何保证）
+    check_true("折线的笔画真的画出来了（accent 色像素数 > 20）",
+               color_count(image, theme.LIGHT.accent, 0, 0, image.width(), image.height()) > 20,
+               f"{color_count(image, theme.LIGHT.accent, 0, 0, image.width(), image.height())} px")
+    QTest.mouseClick(dlg._range_buttons[1], Qt.LeftButton)
+    app.processEvents()
+    check("点「近 90 天」：窗口跟着变、点一个不丢",
+          (dlg.chart._days, len(dlg.chart._points)), (90, 4))
+
+    # 点左列那一行：右半边跟着换成洗衣液（档位项 → 只列表格、图上写说明）
+    target = dlg.list.item(idx_level)
+    rect = dlg.list.visualItemRect(target)
+    widget = dlg.list.itemWidget(target)
+    check_true("左列的行不拦鼠标（拦下来就是看得见、点不着）",
+               widget.testAttribute(Qt.WA_TransparentForMouseEvents))
+    QTest.mouseClick(dlg.list.viewport(), Qt.LeftButton, pos=rect.center())
+    app.processEvents()
+    check("点另一行：选中项跟过去", dlg._index, idx_level)  # noqa: SLF001
+    check("档位项：图里没有百分比点",
+          [p for p in dlg.chart._points if p.percent is not None], [])
+    check("档位项：图上的说明不是「还没有记录」",
+          dlg.chart._note and dlg.chart._note != EMPTY_HINT, True)  # noqa: SLF001
+    check("档位项：明细列的是档位文字",
+          [dlg.table.topLevelItem(i).text(1) for i in range(dlg.table.topLevelItemCount())],
+          ["低"])
+    check("范围按钮互斥（同一时刻只有一个被选中）",
+          [b.isChecked() for b in dlg._range_buttons], [False, True, False])  # noqa: SLF001
+    dlg.close()
+    dlg.deleteLater()
+    page5.deleteLater()
 
     print()
     if FAILS:

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import consumable_history as history
 from ..core import consumables as model
 from ..core.consumables import Consumable
 from ..core.freshness import read_note
@@ -74,6 +75,12 @@ STYLE_LABELS = (
 #: 读数时间腾一行（见 ``ConsumableCard.paintEvent``）。
 BAR_H = 6
 BAR_BOTTOM = 20
+
+#: 消耗历史的巡检间隔。**不能用"值变了才记"**：耗材常常一整天都不变，那样当天
+#: 就一条都没有，折线上分不清"没消耗"和"程序没开"（理由见
+#: ``core/consumable_history.py`` 顶部）。10 分钟只是"零点后多久落下当天第一条"
+#: 的上界——记满一天之后，每次巡检都是纯内存比较，不落盘。
+HISTORY_TICK_MS = 10 * 60 * 1000
 
 #: 圆环样式是**方形卡**（用户 2026-11-18 给的结构图）：上面两行写"这是谁 / 在哪"，
 #: 中间一个占主体的大环，环心是百分比 + 属性名，右下角仍是读数时间。整页一个样式
@@ -141,6 +148,19 @@ def _qss(p: theme.Palette) -> str:
     }}
     QPushButton#Primary:hover {{ background: {theme.blend(theme.ACCENT_GREEN, "#FFFFFF", 0.12)}; }}
     QPushButton#Primary:pressed {{ background: {theme.blend(theme.ACCENT_GREEN, p.bg, 0.18)}; }}
+    /* 页头的小按钮要和右上角两个下拉**同高同底色**（实测下拉 30 = 内容 28 +
+       上下 1px 描边；按钮照抄这一档）：高度差 3px 会让行里三个控件的中线错开
+       1px，底色透明则看不出这里能点（``verify_consumables.py`` 第 12 组钉住） */
+    QPushButton#Tool {{
+        background: {theme.field_bg(p)}; color: {p.text_soft};
+        border: 1px solid {theme.field_border(p)}; border-radius: 9px;
+        padding: 0 14px; min-height: 28px; font-size: 12px;
+    }}
+    QPushButton#Tool:hover {{
+        color: {p.text};
+        border-color: {theme.blend(theme.field_bg(p), p.text, 0.24 if p.is_dark else 0.20)};
+    }}
+    QPushButton#Tool:pressed {{ background: {theme.blend(p.bg, p.text, 0.05)}; }}
     """
 
 
@@ -643,6 +663,14 @@ class ConsumablesPage(QWidget):
         self._drag_guard.aborted.connect(self._on_drag_aborted)
         #: 切家庭时跨重建保留的滚动位置。None = 不保位（普通刷新照旧回顶部）。
         self._pending_scroll: int | None = None
+        #: 消耗历史：内存里一份（``load()`` 读盘），每天第一条新点时整份写回。
+        #: 页面常驻（切页不销毁），所以这一份和文件不会分叉——除了「消耗历史」窗
+        #: 会自己再读一次盘，那份是只读的。
+        self._history = history.load()
+        self._hist_timer = QTimer(self)
+        self._hist_timer.setInterval(HISTORY_TICK_MS)
+        self._hist_timer.timeout.connect(self.record_history)
+        self._hist_timer.start()
 
         col = QVBoxLayout(self)
         col.setContentsMargins(PAGE_MARGIN, 8, PAGE_MARGIN, 18)
@@ -670,6 +698,15 @@ class ConsumablesPage(QWidget):
         trow.addWidget(self.lbl_hint)
         head.addWidget(title_row, 0, Qt.AlignTop)
         head.addStretch(1)
+        # 「消耗历史」入口放页头而不是卡片上：曲线要的横轴比一张卡宽得多，且这里
+        # 一次能切全部监控项（卡片墙是"现在还剩多少"，历史是"掉得多快"，两件事）。
+        self.btn_history = QPushButton("消耗历史", self)
+        self.btn_history.setObjectName("Tool")
+        self.btn_history.setCursor(Qt.PointingHandCursor)
+        self.btn_history.setToolTip("每天记一条读数，看这条耗材掉得多快")
+        self.btn_history.clicked.connect(self.open_history)
+        # 不带对齐参数：和两个下拉一样由布局垂直居中（带 AlignVCenter 会差 1px）
+        head.addWidget(self.btn_history)
         # 卡片样式是**整页一个**（2026-11-18 用户定）：它表达"这页怎么读"，
         # 不是某条监控项的属性，所以不放进配置弹窗、不给每条各设一次。
         lbl_style = QLabel("卡片样式", self)
@@ -846,6 +883,56 @@ class ConsumablesPage(QWidget):
             )
         return rows
 
+    # -- 消耗历史 --------------------------------------------------------
+    def record_history(self) -> None:
+        """巡检一次：给**今天还没有记录**的监控项补一条。
+
+        每天一条、取当天第一次读到的值（理由见 ``core/consumable_history.py``
+        顶部五条）。三条准入条件缺一不可：
+
+        * 配好了属性（空卡没有读数）；
+        * 设备还在、**且在线**——离线时 ``st.get`` 给的是云端缓存里的旧值，
+          记下来会画出一条"没消耗"的假平线；
+        * 拿得到读数（数值项要 ``percent``，档位项要档位文字）。
+
+        只有真出现新点才落盘，所以一天最多写一次文件。
+        """
+        self._record_history(self._rows_from_store())
+
+    def _record_history(self, rows: list[Row]) -> None:
+        today = history.today_text()
+        dirty = False
+        for row in rows:
+            if row.is_shell or not row.item.is_configured:
+                continue
+            st = self.store.devices.get(row.item.did)
+            if st is None or not st.online:
+                continue
+            if row.state_text:
+                # 档位项（洗衣液「低 / 标准」）：没有百分比，只存当天读到哪一档
+                percent, text = None, row.state_text
+            elif row.percent is not None:
+                percent, text = float(row.percent), row.value_text
+            else:
+                continue
+            changed = history.record(
+                self._history, row.item.id, today, percent, text,
+                name=row.name, device=row.device, place=row.place_text,
+            )
+            dirty = dirty or changed
+        if dirty:
+            history.save(self._history)
+
+    def open_history(self) -> None:
+        """打开「消耗历史」窗。和别的子窗口同一条路：压暗 / 模态栈交给主窗口。"""
+        from .consumable_history import ConsumableHistoryDialog
+
+        dialog = ConsumableHistoryDialog(self._p, self._rows, parent=self.window())
+        if self._run_dialog is not None:
+            self._run_dialog(dialog)
+        else:
+            dialog.exec()
+
     def _ordered(self, rows: list[Row]) -> list[Row]:
         mode = self.store.prefs.consumable_sort
         if mode == "level":
@@ -918,6 +1005,9 @@ class ConsumablesPage(QWidget):
         # （2026-11-24）。很便宜：几十条 × 设备数，只写 st.keys。
         self.store.register_consumables()
         rows = self._rows_from_store()
+        # 新加的监控项 / 刚从备份恢复：第一次拿到读数就该落下今天这条，
+        # 不必等 10 分钟的巡检（那会让"今天"从加入的那一刻起才有记录）
+        self._record_history(rows)
         self._rows = self._ordered(rows)
         self._rebuild()
         if keep is not None:
@@ -952,6 +1042,9 @@ class ConsumablesPage(QWidget):
         if not dids:
             return
         rows = self._rows_from_store()
+        # 第一轮轮询拿到值就走这里（``_apply_values`` 只在值**变了**才发这个信号）：
+        # 记一条今天的历史，之后每次都是内存里的日期比较，不落盘。
+        self._record_history(rows)
         changed = False
         fresh: dict[str, Row] = {r.item.id: r for r in rows}
         for cid, card in self._cards.items():
@@ -1037,10 +1130,15 @@ class ConsumablesPage(QWidget):
             self._reflow()
 
     def showEvent(self, event) -> None:  # noqa: N802
-        """第一次上屏时再对一次列数：构造期算出的列数基于默认尺寸，不可信。"""
+        """第一次上屏时再对一次列数：构造期算出的列数基于默认尺寸，不可信。
+
+        顺手补记一次历史：程序可能整夜在托盘里（定时器照跑），但用户也可能刚
+        启动就打开这一页，这一下能让"今天"那条更早落下。
+        """
         super().showEvent(event)
         if self._cards and self._columns() != self._cols:
             self._reflow()
+        self.record_history()
 
     def _reflow(self) -> None:
         cols = self._columns()

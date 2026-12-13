@@ -33,6 +33,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# 耗材页从 2026-12-13 起每次 refresh 都会往 ``<data>/`` 写消耗历史（每天一条），
+# 这里也造了 ConsumablesPage：不隔离的话跑一次验证就污染用户的真数据。
+os.environ["MIHOME_DATA_DIR"] = str(Path(tempfile.mkdtemp(prefix="mihome-hide-")) / "data")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
