@@ -467,8 +467,25 @@ def main() -> int:
     if not files:
         print(f"      跳过：没有规格缓存（{cache}）")
     else:
-        total = en = en_ok = long_ = long_ok = 0
+        total = en = en_ok = long_ = long_ok = skipped = 0
         leftover: set[str] = set()
+
+        def translatable(text: str) -> bool:
+            """算不算"该翻译的文案"。故障码 / 档位区间 / 品牌协议名不算。
+
+            **分母也要剔掉它们**（2026-12-13 新装两台空调后暴露）：一台空调的
+            ``fault-value`` 就有一百多条故障码，把它们算进分母会把覆盖率从 82%
+            压到 79%——分母跟着新装设备涨，跟翻译进度无关。低于 80% 并不说明
+            "翻译退步了"，所以转不动的文案不参与翻译率。
+            """
+            if not re.search(r"[A-Za-z]", text):
+                return False
+            if re.fullmatch(r"[A-Z]{1,3}\d*(?:\.\d+)?", text):   # C1 / E2.1 / PA / PC
+                return False
+            if re.fullmatch(r"[\d.\-]+", text):                  # 3-6 / 10-18 这类区间
+                return False
+            return text not in ASCII_OK                          # HDMI 1 / HomeKit / NFC
+
         for f in files:
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
@@ -479,6 +496,9 @@ def main() -> int:
                 for o in p.value_list:
                     total += 1
                     if o.display and not _CJK.search(o.display) and re.search(r"[A-Za-z]", o.display):
+                        if not translatable(o.display):
+                            skipped += 1
+                            continue
                         en += 1
                         if _CJK.search(o.display_short):
                             en_ok += 1
@@ -492,7 +512,7 @@ def main() -> int:
         check_true(
             "英文文案多数已转中文（≥ 80%）",
             en == 0 or en_ok / en >= 0.8,
-            f"{en_ok}/{en}",
+            f"{en_ok}/{en}（另有 {skipped} 条故障码 / 品牌 / 编号不计入分母）",
         )
         check_true("超长文案全部收进上限", long_ == long_ok, f"{long_ok}/{long_}")
         odd = {t for t in leftover if not re.fullmatch(r"[A-Z]{1,3}\d*(?:\.\d+)?", t)} - ASCII_OK
