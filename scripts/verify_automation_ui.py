@@ -2073,6 +2073,64 @@ check("换成没人占的键就绿了（探测结果按组合缓存，不会串�
 ed_os.done(0)
 del service2.registry
 
+# 2026-12-15 用户报：启用中的规则（PageDown）改名保存被拦，提示"被其它程序占用"。
+# 真因：编辑页建界面时本规则的热键还没挂起，试注册探测把它探成"被占用"并缓存；
+# 挂起热键后缓存没清，保存校验又拿旧结论拦人。注册表替身按"未挂起的启用规则
+# 等于占着"来模拟真 probe 的行为。
+print("\n--- 编辑启用中的规则：自己的热键不能把自己探成被别的程序占用（12-15） ---",
+      flush=True)
+
+
+class _SelfAwareReg:
+    def __init__(self, svc) -> None:
+        self.svc = svc
+
+    def probe(self, keys: str) -> str:
+        users = [r for r in self.svc.rules.active()
+                 if r.enabled and any(t.type == "keyboard" and t.keys == keys
+                                      for t in r.triggers)]
+        if users and not all(r.id in self.svc.paused_rules for r in users):
+            return "被其它程序占用，换个键"
+        return ""
+
+
+service2.rules.rules.append(
+    Rule(id="self1", name="旧名字", triggers=trig("PageDown"), enabled=True,
+         home="1001", actions=[evt_action("示例事件")]))
+service2.registry = _SelfAwareReg(service2)
+ed_self = A.AutomationDialog(service2, theme.LIGHT, "self1")
+row_self = ed_self._trigger_rows[0]
+check("打开编辑页后自己的键仍是「可以注册」",
+      row_self.status_state() == ("Ok", "可以注册"), str(row_self.status_state()))
+check("状态小字也是绿的（缓存没有把旧结论留住）",
+      row_self.status.objectName() == "Ok"
+      and row_self.status.text() == "可以注册",
+      f"{row_self.status.objectName()} / {row_self.status.text()}")
+ed_self.name_edit.setText("新名字")
+check("只改名字能保存", ed_self._save(quiet=True) is True, ed_self.error_label.text())
+saved_self = next(r for r in service2.rules.rules if r.id == "self1")
+check("名字确实写回去了", saved_self.name == "新名字", saved_self.name)
+ed_self.done(0)
+check("关闭编辑页后热键恢复（不再暂停）",
+      "self1" not in service2.paused_rules and service2.rules.get("self1").enabled)
+
+# 占用方在编辑页开着时退出：点保存要重新探一次，不能拿旧的红字结论一直拦着
+blocked_free = {"Ctrl+Alt+F12"}
+service2.registry = _FakeReg(blocked_free)
+ed_free = A.AutomationDialog(service2, theme.LIGHT)
+ed_free._add_trigger()
+r_free = ed_free._trigger_rows[0]
+r_free.kind.setCurrentIndex(r_free.kind.findData("keyboard"))
+r_free.set_keys("Ctrl+Alt+F12")
+check("被占用时先报红",
+      r_free.block_reason() == "被其它程序占用，换个键", r_free.block_reason())
+ed_free._add_action(evt_action("示例事件"))
+blocked_free.clear()
+check("点保存时重探：占用方已退出就能保存",
+      ed_free._save(quiet=True) is True, ed_free.error_label.text())
+ed_free.done(0)
+del service2.registry
+
 # 「本程序启动时」（11-17 落地）：没有键，键帽与手动选键都要藏起来，
 # 而且**不能被"快捷键格式不对"拦掉**（block_reason 对空键必须早退）
 print("\n--- 编辑页：「本程序启动时」不需要键 ---", flush=True)

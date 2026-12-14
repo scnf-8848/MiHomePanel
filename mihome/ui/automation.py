@@ -671,6 +671,11 @@ class TriggerRow(QWidget):
         self._probed[keys] = out
         return out
 
+    def forget_probe(self) -> None:
+        """丢掉试注册探测缓存。注册表状态变了（比如编辑页挂起了本规则的热键）
+        或点保存要重新核一遍时调：旧结论可能把「自己的键」当成别的程序占着。"""
+        self._probed.clear()
+
     def refresh_status(self) -> None:
         """右侧小字：绿 = 这个键存得进去，红 = 为什么存不进去。
 
@@ -1870,6 +1875,10 @@ class AutomationDialog(QDialog):
                 # 内部就会 sync 一次：顺带把"本该注册却没注册"的键重试一遍
                 # （别的程序先占了、或它退出后一直哑着）
                 suspend(self._paused_id)
+            # 界面建好时本规则的热键还没退，``_fill_form`` 里的试注册把「自己的键」
+            # 探成了「被其它程序占用」并缓存下来；挂起后必须丢缓存重探一次，
+            # 否则改个名字都会被这条假占用拦住（2026-12-15 用户报）。
+            self._refresh_status(fresh=True)
         else:
             # 新建规则没有要退的热键，但也对齐一次注册表：从别处（比如托盘）直接
             # 开编辑页时，同样要拿到**这一次**的真实占用状态。
@@ -2581,6 +2590,9 @@ class AutomationDialog(QDialog):
                 *self._else_rows]
         for row in rows:
             row.reveal_missing()
+        # 保存前重新探一次热键：缓存可能是打开编辑页时（热键还没挂起）留下的假占用
+        for row in self._trigger_rows:
+            row.forget_probe()
         # 填法 / 范围都只在本行报（用户 11-13 指定）：core 只拿到毫秒，看不出
         # 用户敲了什么，混进 validate_rule 只会得到"要在 0–600000 毫秒之间"这种
         # 答非所问。这里也不写底部错误条、不弹 notice——红字就在输入框右边亮着，
@@ -2643,8 +2655,10 @@ class AutomationDialog(QDialog):
             widget.setFocus()
 
     # -- 状态 ------------------------------------------------------------
-    def _refresh_status(self) -> None:
+    def _refresh_status(self, *, fresh: bool = False) -> None:
         for row in self._trigger_rows:
+            if fresh:
+                row.forget_probe()
             row.refresh_status()
 
     def _dup_note(self, keys: str) -> bool:
