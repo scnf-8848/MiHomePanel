@@ -1326,6 +1326,19 @@ def main() -> int:
     app.processEvents()
     check("左列列出全部监控项（空卡不算）", dlg.list.count(), len(page5._rows))  # noqa: SLF001
     check("默认停在第一条", dlg._index, 0)  # noqa: SLF001
+    # 左列第二行**必须带设备名**（用户 2026-12-14：一间房里四条「电池电量」，
+    # 只写「家庭 · 房间」根本分不清是哪台）
+    metas = []
+    for i in range(dlg.list.count()):
+        widget = dlg.list.itemWidget(dlg.list.item(i))
+        row = page5._rows[i]  # noqa: SLF001
+        metas.append((row.device in widget.meta._full,
+                      row.place_text in widget.meta._full))
+    check("左列每行都带设备名 + 位置", metas, [(True, True)] * len(metas))
+    check("右半边标题也带设备名（换一条跟着换）",
+          (dlg.lbl_place.text(), dlg.lbl_name.text()),
+          (f"{page5._rows[0].device} · {page5._rows[0].place_text}",  # noqa: SLF001
+           page5._rows[0].name))  # noqa: SLF001
     # 行序按"余量低者优先"：洗衣液（档位「低」）排在 15% 的滤芯前面，所以数值那条
     # 要按 id 找下标，别假设第 0 / 1 行是谁
     idx_filter = next(i for i, r in enumerate(page5._rows)  # noqa: SLF001
@@ -1335,9 +1348,11 @@ def main() -> int:
     dlg.list.setCurrentRow(idx_filter)
     app.processEvents()
     check("折线拿到 4 个点（含今天）", len(dlg.chart._points), 4)  # noqa: SLF001
+    # 期望值不能写死某一天（第一版写了 "12-13"，第二天跑就 FAIL）：系列里
+    # 是"今天" + 12-10 / 11 / 12 三条
     check("明细表按时间倒序，最新在上",
           [dlg.table.topLevelItem(i).text(0) for i in range(dlg.table.topLevelItemCount())],
-          ["12-13", "12-12", "12-11", "12-10"])
+          [hist.today_text()[5:], "12-12", "12-11", "12-10"])
     check("变化列是相对上一条的百分点",
           [dlg.table.topLevelItem(i).text(2) for i in range(4)],
           ["-9%", "-12%", "-6%", "—"])
@@ -1373,6 +1388,32 @@ def main() -> int:
           ["低"])
     check("范围按钮互斥（同一时刻只有一个被选中）",
           [b.isChecked() for b in dlg._range_buttons], [False, True, False])  # noqa: SLF001
+    # 同名属性的两条（真实场景：一间房里四台设备都在测电池电量）——
+    # 界面上唯一的区分就是第二行的设备名
+    dup = [
+        Row(item=Consumable(did="d1", siid=2, piid=9, warn=20, crit=10),
+            name="电池电量", device="温湿度传感器", room="客厅", percent=80.0,
+            level=0, value_text="80%", home="示例家庭", home_id="h1", room_id="r1"),
+        Row(item=Consumable(did="d2", siid=2, piid=9, warn=20, crit=10),
+            name="电池电量", device="门窗传感器", room="客厅", percent=90.0,
+            level=0, value_text="90%", home="示例家庭", home_id="h1", room_id="r1"),
+    ]
+    ddlg = ConsumableHistoryDialog(theme.LIGHT, dup)
+    ddlg.resize(900, 600)
+    ddlg.show()
+    app.processEvents()
+    dup_texts = [ddlg.list.itemWidget(ddlg.list.item(i)).meta._full
+                 for i in range(ddlg.list.count())]
+    check("同名属性：两行第二行文字不同（设备名在最前）", dup_texts,
+          ["温湿度传感器 · 示例家庭 · 客厅", "门窗传感器 · 示例家庭 · 客厅"])
+    check("同名属性：标题也分得开",
+          (ddlg.lbl_name.text(), ddlg.lbl_place.text()),
+          ("电池电量", "温湿度传感器 · 示例家庭 · 客厅"))
+    check("长设备名走省略号，但列表项 tooltip 留全名",
+          ("温湿度传感器" in ddlg.list.item(0).toolTip(),
+           ddlg.list.item(0).toolTip().count("\n")), (True, 2))
+    ddlg.close()
+    ddlg.deleteLater()
     dlg.close()
     dlg.deleteLater()
     page5.deleteLater()

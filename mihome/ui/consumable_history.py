@@ -62,7 +62,7 @@ from .chrome import (
     surface_bg,
     surface_border,
 )
-from .widgets import draw_text
+from .widgets import ElidedLabel, draw_text
 
 #: 折线面板的留白（左 / 上 / 右 / 下）。左边留 40 给 "100%" 这类刻度。
 CHART_LEFT = 42
@@ -77,8 +77,10 @@ DOT_LIMIT = 45
 #: 时间范围：``(天数, 文案)``。0 = 全部（不裁）。
 RANGES = ((30, "近 30 天"), (90, "近 90 天"), (0, "全部"))
 
-#: 左列宽度。够放「净化器 · 客厅」这一档的 11px 副标题，又不至于把折线挤窄。
-PICK_W = 244
+#: 左列宽度。第二行从 2026-12-14 起是「设备 · 家 · 房间」，比原来的「家 · 房间」
+#: 长一截：264 是「客厅温湿度传感器 · 示例家庭 · 客厅」这类名字能露出设备全名的宽度，
+#: 再宽就把右边的折线挤窄了（长名字仍有省略号 + 列表项 tooltip）。
+PICK_W = 264
 
 #: 图表空态的两行字。提成常量只为一件事：验证脚本能断言"空态文案换过了"
 #: （offscreen 下中文渲染成豆腐块，读不出文字）。
@@ -136,6 +138,17 @@ def _short_date(day: str, span_days: int) -> str:
 
 def _percent_text(value: float | None) -> str:
     return "—" if value is None else f"{value:.0f}%"
+
+
+def pick_meta(row) -> str:
+    """左列第二行 / 右半边标题旁的副标题：「设备 · 家庭 · 房间」。
+
+    设备名在**最前**：同一间房里同型号传感器常有好几条（用户 2026-12-14 报
+    四个「电池电量」分不清），先给"哪一台"才有区分意义；家庭与房间是跨家庭
+    时才会不同的次级信息。设备已不存在时 ``row.device`` 本身是「设备已不存在」，
+    ``place_text`` 为空，只留这一句。
+    """
+    return " · ".join(p for p in (row.device, row.place_text) if p)
 
 
 class HistoryChart(QWidget):
@@ -372,7 +385,12 @@ class HistoryChart(QWidget):
 
 
 class _PickRow(QWidget):
-    """左列的一行：名字 / 位置（两行）+ 右侧当前读数。被 ``QListWidget`` 用作 itemWidget。"""
+    """左列的一行：名字 / 设备·位置（两行）+ 右侧当前读数。``QListWidget`` 的 itemWidget。
+
+    **第二行必须带设备名**（2026-12-14 用户报「四个『电池电量』分不清是哪台」）：
+    只写「家庭 · 房间」时，同一间房里同一类传感器有四五条，界面上就是几行一模一样的
+    字。属性名回答"量的是什么"，设备名回答"哪一台"，两样都要有。
+    """
 
     def __init__(self, row, palette: theme.Palette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -385,10 +403,13 @@ class _PickRow(QWidget):
         col = QVBoxLayout()
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(2)
-        self.name = QLabel(row.name, self)
+        # 用 ``ElidedLabel`` 而不是 ``QLabel``：设备名比属性名长得多
+        # （「Xiaomi 智能家庭屏 6」），长名字会顶宽整列或直接截半个字；
+        # 省略号 + tooltip 里给全名。
+        self.name = ElidedLabel(row.name, self)
         self.name.setObjectName("PickName")
         self.name.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.meta = QLabel(row.place_text or row.device, self)
+        self.meta = ElidedLabel(pick_meta(row), self)
         self.meta.setObjectName("Hint")
         self.meta.setAttribute(Qt.WA_TransparentForMouseEvents)
         col.addWidget(self.name)
@@ -532,6 +553,12 @@ class ConsumableHistoryDialog(QDialog):
         for row in self._rows:
             item = QListWidgetItem(self.list)
             item.setSizeHint(_pick_size())
+            # 行里的字是 ``WA_TransparentForMouseEvents``（要让点选落到列表上），
+            # 所以 ``ElidedLabel`` 自己的 tooltip 永远等不到 hover——长设备名被
+            # 省略号截掉之后，只能靠这一层列表项的 tooltip 把全名给出来。
+            item.setToolTip("\n".join(p for p in (
+                row.name, pick_meta(row), f"现在：{row.value_text or '—'}",
+            ) if p))
             widget = _PickRow(row, self._p, self.list)
             self.list.setItemWidget(item, widget)
 
@@ -557,7 +584,7 @@ class ConsumableHistoryDialog(QDialog):
         row = self._rows[self._index]
         series = self._history.get(row.item.id)
         self.lbl_name.setText(row.name)
-        self.lbl_place.setText(row.place_text or row.device)
+        self.lbl_place.setText(pick_meta(row))
         self.lbl_value.setText(row.value_text or "—")
         color = row.color if (row.percent is not None or row.state_text) else self._p.text_mute
         self.lbl_value.setStyleSheet(
