@@ -73,7 +73,11 @@
   首帧 2.77 s；判据是规格里的服务 `p2p-stream` / `video-doorbell` /
   `door-lock-camera`，不是品类（门锁的 `category` 都是 `lock`）。
   真要做先改 `core/camera.py` 的 `is_camera()`（现在只认 `category=="camera"`
-  或型号带 camera）和监控页 / 卡片墙的选源；**回放不适用**（没存储卡）。
+  或型号带 camera）和监控页 / 卡片墙的选源；**存储卡回放不适用**（没存储卡）。
+  但 **2026-12-15 实测云端事件录像两台锁都能拿**：`business.smartcamera.api.io.mi.com`
+  的 `eventlist`（换 xiaomiio 票 + RC4 签名）→ `m3u8` → AES-128 解密成 fMP4；
+  4 Pro 88 条、V6 Max 73 条、约 72 小时滚动（`NONE_VIP` 也有，免费事件短视频）。
+  实时取流与云录像互不依赖（4 Pro 实时 `-106` 但录像照有）。
   4 Pro（`xiaomi.lock.s1`）2026-12-15 在非实时档真探了一次：`mode=3` /
   `live-video-streaming=false`，`miss_get_vendor` 0.2 s 直接回 `code=-106`
   （`rpc response code error`），走不到 relay/go2rtc——错误提示要翻成
@@ -82,7 +86,7 @@
   接入只做只读：`online` 且带视频服务才给入口，离线提示等一次事件。
   → [lock-camera-stream.md](docs/reference/lock-camera-stream.md)；
   探针 `scripts/out/probe_lock_stream.py` / `probe_lock_frame.py` /
-  `probe_lock_4pro.py`（不入库）
+  `probe_lock_4pro.py` / `probe_lock_cloud.py` / `probe_lock_clip.py`（不入库）
 
 ## C. 技术债 / 维护项（6 条）
 

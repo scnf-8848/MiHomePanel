@@ -75,6 +75,45 @@ miss_get_vendor（云端拿 P2P 授权）
 「门锁不在实时画面档 / 未联网，等门口有人经过或按门铃唤醒后再试」，
 别写成"授权失败请重试"。
 
+## 2.2 云端事件录像：两台锁都能拿到（2026-12-15 02:2x，只读）
+
+**和实时画面是两条独立的路**：4 Pro 实时授权被 `-106` 拒了，但它的**事件录像照样在云上**。
+视频按事件保存在 `business.smartcamera.api.io.mi.com`（就是摄像头云事件那套），
+账号 `vipStatusEnum=NONE_VIP`、`freeHomSurStatus=false`，却**有数据**——免费滚动约 72 小时。
+
+链路（全部 GET，未写任何属性）：
+
+1. 换票：用现有 `passToken`/`cUserId`/`serviceToken` 走
+   `account.xiaomi.com/pass/serviceLogin?sid=xiaomiio&_json=true` → 拿新 `ssecurity` + `location`，
+   GET `location`（sts）拿新 `serviceToken`（236 字符）。**必须用新 `ssecurity` 做 RC4 签名**，
+   cookie 同时带 `serviceToken`（旧）和 `yetAnotherServiceToken`（新）。
+   `business.smartcamera` 的签名 path 用原样（`/common/app/...`）。
+2. 列表：`GET /common/app/get/eventlist`，参数
+   `did / model / doorBell=true / eventType=Default / needMerge=true / sortType=DESC / region=CN /
+   language=zh_CN / beginTime / endTime（毫秒）/ limit=20`。
+   返回 `data.thirdPartPlayUnits[]`（每条：`fileId`、`videoStoreId`、`imgStoreId`、`eventType`、
+   `duration`、`createTime`、`expireTime`、`isAlarm`、`channel`、`extraInfo`）+
+   `isContinue` / `nextTime`（翻页：把 `nextTime` 当新 `endTime` 继续问）。
+   `limit=100` 会回 `code=400201`，别把页开太大。`/miot/camera/app/v1/alarm/playlist/limit`
+   对这两台锁只回 `playUnits: []`（空），列表得走 `eventlist`。
+3. 播放列表：`GET /common/app/m3u8`（`did / model / fileId / isAlarm / videoCodec=H265`）→
+   标准 HLS：`#EXT-X-KEY:METHOD=AES-128,URI=…,IV=0x…` + 若干 `#EXTINF` 分片（3~4 秒一段）。
+4. 解密：key URI 原样 GET 回 16 字节；分片用 AES-128-CBC（该 key + 该 IV）解出 **fMP4**
+   （`ftypisom…moov`）。实测首个事件：4 Pro 3 段（337 KB / 279 KB / 369 KB）、
+   V6 Max 2 段（716 KB / 572 KB），逐段头都是 `ftyp`。
+
+| 2026-12-15 02:2x 统计（7 / 30 / 180 天窗口结果相同） | 小米门锁 4 Pro | 鹿客 V6 Max |
+| --- | --- | --- |
+| 可见事件片段 | **88 条** | **73 条** |
+| 时间跨度 | 12-12 04:53 → 12-14 22:25 | 12-12 07:13 → 12-14 18:53 |
+| 保留期 | `expireTime − createTime` = 259,205,000 ms ≈ **3.0 天**（72 小时滚动） | 同 |
+| 单条时长 | 9.0–24.2 s（`Pass`、`FaceUnlock:Pass`、`Pass:UnlockFromInside:Stay:FaceUnlock` 等） | 6.15–25.35 s（`Pass`） |
+| 字段 | `channel=0`、`isAlarm=true`、`isCloud=false` | 无 `channel`、`isAlarm=true`、`extraInfo` 里有 `video_time` |
+
+注意：`isCloud=false` + `expireTime≈3 天后` 说明这是**事件触发**的免费短视频，不是付费全时段云存
+（账号确实没 VIP）；`thirdPartPlayUnits` 的 `needMerge=true` 已把同一事件的多段并成一条。
+探针：`scripts/out/probe_lock_cloud.py`（列表）、`probe_lock_clip.py`（取 key + 截首片解密），均不入库。
+
 ## 3. 踩过的坑（下次探针直接照着避）
 
 1. **`/api/frame.jpeg` 报 500 不等于取流失败**：这台机器没装系统 ffmpeg，go2rtc 的
@@ -98,8 +137,10 @@ miss_get_vendor（云端拿 P2P 授权）
 2. **谁进选源**：监控页 / 摄像头墙 / 详情页的播放键都按品类筛 `camera`。要接就得让
    这类锁进同一份"可播设备"集合，且卡片不能因此变成摄像头卡片（门锁还是门锁卡片，
    只是多一个「看门口」入口）。
-3. **回放不适用**：这类设备没有存储卡，`records()` / `0x10d` 那套别接；`0x10e` 之类
-   的探测也没做过。
+3. **回放分两种，别混**：门锁没有本地存储卡 → go2rtc 的 `records()` / `0x10d` 那套存储卡回放
+   不适用；但**云端事件录像能拿**（§2.2，走 `business.smartcamera` 的 `eventlist` + `m3u8`，
+   AES-128 解密成 fMP4，不用 go2rtc、也不用 P2P）。要接的是这条云录像链，别去碰
+   `record()` / `xiaomipvr://`。
 4. **省电档：不自动切档，这是定论**（2026-12-15 用户否决）。V6 Max 有 `eco`、4 Pro 有
    `mode` / `live-video-streaming`，但**不写**：① 写属性是改设备；② 4 Pro 上即使写对了
    档位也未必立刻能看（非实时档不连 Wi-Fi，要事件触发联网，见 §1）；③ 用户明确不要。
@@ -112,8 +153,10 @@ miss_get_vendor（云端拿 P2P 授权）
 - 没有对任何门锁写属性、没有改 `mode` / `eco` / `live-video-streaming`。
 - **定论：不做「开播前自动切实时档」**（2026-12-15 用户否决，理由见 §4 第 4 条）。
 - 没有把锁加进程序的摄像头列表，`ui/` 一行没动。
-- 没测 4 Pro 取流：非实时档下 `miss_get_vendor` 直接 `-106`，没得拨（§2.1）。
-- 没测声音 / 双向对讲 / 云存 / SD 回放。
+- 没测 4 Pro 实时取流：非实时档下 `miss_get_vendor` 直接 `-106`，没得拨（§2.1）。
+- 云录像只验证到"列表 + 首条事件分片逐段解密成 fMP4"；没有接播放器、没测全量下载/并发、
+  没测缩略图（`imgStoreId`）与声音轨。
+- 没测声音 / 双向对讲 / SD 回放。
 
 ## 6. 探针与产物（都不入库）
 
