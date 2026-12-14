@@ -22,7 +22,7 @@
 > **监控页已落地**（2026-11-19）：三种入口都接了页面，「功能区收尾」只剩图标 / 排布 /
 > 常驻这些视觉待定，不再占 A 段条目。
 
-## B. 待排期：想法已记、暂不做 / 未排期（6 条）
+## B. 待排期：想法已记、暂不做 / 未排期（7 条）
 
 - **卡片内容原子化**（2026-11-25 提出，**2026-11-26 用户定搁置**——现有 9 个样式用着
   没问题，没有非改不可的理由）：命题是"卡片样式只管大小、格子由用户自己排 + 编辑页"。
@@ -66,6 +66,18 @@
   别的厂商可能真的是"设置"）。动手前先用 `scripts/probe_*.py` 把 57 份规格里
   "uint32 + 无枚举 + 名字含 setting/function/param/data/时间戳/经纬度" 的清单导出来，
   按型号或品类核一遍再定；**别在 `_advanced` 里加启发式就完事**。
+
+- **带猫眼的门锁接进摄像头体系（2026-12-14 探针验证，能力已通、功能没做）**：
+  共享家庭那台鹿客 V6 Max（`loock.lock.401`）实测能走完摄像头同一条链路
+  （`miss_get_vendor` → relay → go2rtc `xiaomi://`），拿到 1984×1984 / 15 fps HEVC，
+  首帧 2.77 s；判据是规格里的服务 `p2p-stream` / `video-doorbell` /
+  `door-lock-camera`，不是品类（门锁的 `category` 都是 `lock`）。
+  真要做先改 `core/camera.py` 的 `is_camera()`（现在只认 `category=="camera"`
+  或型号带 camera）和监控页 / 卡片墙的选源；**回放不适用**（没存储卡）。
+  4 Pro（`xiaomi.lock.s1`）规格里有 `door-lock-camera` + `live-video-streaming`
+  但**没实测**；开播前要不要自动切实时档属于**写设备**，必须先问。
+  → [lock-camera-stream.md](docs/reference/lock-camera-stream.md)；
+  探针 `scripts/out/probe_lock_stream.py` / `probe_lock_frame.py`（不入库）
 
 ## C. 技术债 / 维护项（6 条）
 
