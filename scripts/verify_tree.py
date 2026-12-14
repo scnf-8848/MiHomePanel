@@ -747,8 +747,8 @@ def section_panels() -> None:
         # 外观页三块（背景 / 顶栏展示 / 家庭标签）：摄像头取流方式 2026-11-18 挪到了
         # 独立的「设备」页 —— 外观管"长什么样"，取流方式管"怎么连设备"；
         # 顶栏展示是 2026-11-22 加的（顶栏三颗胶囊各一个开关）。
-        check(f"{pal.name}：外观页三张卡（背景 / 顶栏展示 / 家庭标签）",
-              len(cards_of(0)) == 3, f"{len(cards_of(0))} 张")
+        check(f"{pal.name}：外观页四张卡（背景 / 顶栏展示 / 快捷语音指令 / 家庭标签）",
+              len(cards_of(0)) == 4, f"{len(cards_of(0))} 张")
         check(f"{pal.name}：排序页一张卡（两棵树用 tab 切换）", len(cards_of(1)) == 1,
               f"{len(cards_of(1))} 张")
         check(f"{pal.name}：隐藏页一张卡", len(cards_of(2)) == 1, f"{len(cards_of(2))} 张")
@@ -804,9 +804,19 @@ def section_panels() -> None:
               len(header_card.findChildren(StatusChip)) == 3,
               f"{len(header_card.findChildren(StatusChip))} 颗")
 
+        # 「快捷语音指令」卡：2026-12-15 加，一行开关（默认开），无分隔线
+        voice_card = cards_of(0)[2]
+        check(f"{pal.name}：快捷语音指令卡 1 行、无分隔线",
+              (len(voice_card.findChildren(SettingsRow)),
+               len(voice_card.findChildren(QFrame, "RowDivider"))) == (1, 0),
+              f"{len(voice_card.findChildren(SettingsRow))} 行 / "
+              f"{len(voice_card.findChildren(QFrame, 'RowDivider'))} 线")
+        check(f"{pal.name}：快捷语音指令开关初始打开",
+              dlg.sw_speaker_bar._on is True)  # noqa: SLF001
+
         # 外观页："家庭标签"卡里两行（排列 / 激活样式）+ 预览；三段 → 两条线。
-        # 卡序：背景 / 顶栏展示 / 家庭标签，别拿第 0 张（背景是色块网格，没有行）
-        tags = cards_of(0)[2]
+        # 卡序：背景 / 顶栏展示 / 快捷语音指令 / 家庭标签，别拿第 0 张（背景是色块网格，没有行）
+        tags = cards_of(0)[3]
         check(f"{pal.name}：家庭标签卡 2 行 + 预览 + 2 条线",
               (len(tags.findChildren(SettingsRow)),
                len(tags.findChildren(QFrame, "RowDivider"))) == (2, 2),

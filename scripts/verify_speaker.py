@@ -705,6 +705,72 @@ def test_main_window(app: QApplication) -> None:
         win.shutdown()
 
 
+def test_bar_toggle(app: QApplication) -> None:
+    """设置 → 外观 → 快捷语音指令：开关写偏好，主窗口整条横带跟着藏 / 回来。"""
+    from mihome.core.prefs import Prefs
+    from mihome.ui.main_window import MainWindow
+    from mihome.ui.settings import SettingsDialog
+
+    win = MainWindow(theme.LIGHT, tray_available=False)
+    win._save_settings = lambda: None  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        win.show()
+        app.processEvents()
+        check("默认指令条横带可见", win._band.isVisible() is True)  # noqa: SLF001
+        dlg = SettingsDialog(win.store, theme.LIGHT, tray_available=False)
+        try:
+            check("设置里指令条开关初始为开",
+                  dlg.sw_speaker_bar._on is True)  # noqa: SLF001
+            seen: list[bool] = []
+            dlg.speaker_bar_changed.connect(seen.append)
+            dlg.speaker_bar_changed.connect(lambda _on: win._sync_band())  # noqa: SLF001
+            sw = dlg.sw_speaker_bar
+            sw.set_on(False)
+            sw.toggled.emit(False)
+            app.processEvents()
+            check("关掉写进偏好", win.store.prefs.speaker_bar is False)
+            check("落盘后读回关闭", Prefs(win.prefs.path).speaker_bar is False)
+            check("发信号给主窗口", seen == [False], str(seen))
+            check("主窗口横带随之隐藏", win._band.isVisible() is False)  # noqa: SLF001
+            # 切一次页再回卡片墙：关掉的偏好不能被切页覆盖掉
+            win._show_page(0, None)  # noqa: SLF001
+            app.processEvents()
+            check("切页回卡片墙仍按偏好隐藏",
+                  win._band.isVisible() is False)  # noqa: SLF001
+            sw.set_on(True)
+            sw.toggled.emit(True)
+            app.processEvents()
+            check("再打开也写回偏好", win.store.prefs.speaker_bar is True)
+            check("主窗口横带随之回来", win._band.isVisible() is True)  # noqa: SLF001
+            # 偏好为开时切到功能区页面仍按老规矩整条藏，回卡片墙恢复
+            win._show_page(1, "automation")  # noqa: SLF001
+            app.processEvents()
+            check("切到功能区页面横带整条藏",
+                  win._band.isVisible() is False)  # noqa: SLF001
+            win._show_page(0, None)  # noqa: SLF001
+            app.processEvents()
+            check("回卡片墙横带恢复",
+                  win._band.isVisible() is True)  # noqa: SLF001
+        finally:
+            dlg.deleteLater()
+        # 关着偏好重启：新窗口一出来就不带那条横带
+        Prefs(win.prefs.path).set_speaker_bar(False)
+        win2 = MainWindow(theme.LIGHT, tray_available=False)
+        win2._save_settings = lambda: None  # type: ignore[method-assign]  # noqa: SLF001
+        try:
+            win2.show()
+            app.processEvents()
+            check("关着偏好重启后横带仍隐藏",
+                  win2._band.isVisible() is False)  # noqa: SLF001
+            check("关着偏好重启后指令条还在（只是不可见）",
+                  win2.speaker_bar is not None and not win2.speaker_bar.isVisible())
+        finally:
+            win2.shutdown()
+        Prefs(win.prefs.path).set_speaker_bar(True)
+    finally:
+        win.shutdown()
+
+
 def main() -> int:
     test_capability()
     test_collect()
@@ -715,6 +781,7 @@ def main() -> int:
     test_bar(app)
     test_panel_flow(app)
     test_main_window(app)
+    test_bar_toggle(app)
     print()
     if FAILS:
         print(f"{len(FAILS)} 项失败：")

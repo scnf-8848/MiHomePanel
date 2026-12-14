@@ -252,6 +252,18 @@ def main() -> int:
           [bad_header.shows_header(k) for k in ("online", "temperature", "humidity")],
           [True, True, False])
 
+    # 快捷语音指令条显隐（2026-12-15）：默认开，关掉落盘、读回仍关，坏值退回默认
+    bar_path = prefs.path.with_name("speaker-bar.json")
+    bar_prefs = Prefs(bar_path)
+    check("指令条默认显示", bar_prefs.speaker_bar, True)
+    check("关掉指令条", bar_prefs.set_speaker_bar(False), True)
+    check("同一状态重复设置不写盘", bar_prefs.set_speaker_bar(False), False)
+    check("关掉的指令条读回来仍是关", Prefs(bar_path).speaker_bar, False)
+    check("再打开也写回", Prefs(bar_path).set_speaker_bar(True), True)
+    bad_bar_path = bar_path.with_name("speaker-bar-bad.json")
+    bad_bar_path.write_text(json.dumps({"speaker_bar": "off"}), encoding="utf-8")
+    check("指令条坏值退回默认开", Prefs(bad_bar_path).speaker_bar, True)
+
     # 摄像头预热（2026-11-27 曾加、同日删除）与取流方式（2026-12-02 删除，
     # 只走远程中继）：两个字段都已移除，老文件里残留的键读进来忽略、且不写回。
     legacy_path = prefs.path.with_name("camera-preheat-legacy.json")

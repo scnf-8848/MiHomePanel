@@ -356,6 +356,8 @@ class SettingsDialog(QDialog):
     #: 顶栏三块胶囊的显隐变了（参数是 ``prefs.HEADER_ITEMS`` 里的一员）。
     #: 主窗口收到后重算顶栏：少一颗就多出一截余量，温湿度可能因此重新放得下。
     header_changed = Signal(str)
+    #: 快捷语音指令条显隐（设置 → 外观）。主窗口据此同步横带显不显示。
+    speaker_bar_changed = Signal(bool)
     #: "logout" = 用户点了退出登录；"login" = 未登录状态下点了扫码登录。
     #: 真正的动作交给主窗口做（登录窗口、清空设备墙都在那边），这里只发信号。
     account_action = Signal(str)
@@ -528,7 +530,8 @@ class SettingsDialog(QDialog):
         self._page_head(
             col, "外观",
             "明暗决定文字与控件的深浅；背景预设只换窗口底和卡片的透明度；"
-            "顶栏展示决定右上角那几颗胶囊画不画。改动都立即生效，并会记住。",
+            "顶栏展示决定右上角那几颗胶囊画不画，快捷语音指令决定卡片墙上方的输入条画不画。"
+            "改动都立即生效，并会记住。",
         )
 
         # 「主题」和「背景」合并成一块：上排明暗两档，下面是 24 个背景色块。
@@ -577,6 +580,21 @@ class SettingsDialog(QDialog):
         note.setContentsMargins(0, 4, 0, 4)
         show.add_unit(note)
         col.addWidget(show)
+
+        col.addSpacing(8)
+        self._section(col, "快捷语音指令")
+        voice = SettingsCard()
+        self.sw_speaker_bar = ToggleSwitch(
+            on=self.store.prefs.speaker_bar, palette=self._p, size="sm"
+        )
+        self.sw_speaker_bar.toggled.connect(self._on_speaker_bar)
+        voice.add_row(
+            "显示指令条",
+            self.sw_speaker_bar,
+            sub="卡片墙上方那条快捷语音指令输入框。关掉后卡片墙直接顶到窗口上沿；"
+                "切到自动化 / 耗材 / 监控页本来就不显示。不影响已选音箱与静默设置。",
+        )
+        col.addWidget(voice)
 
         col.addSpacing(8)
         self._section(col, "家庭标签")
@@ -761,6 +779,13 @@ class SettingsDialog(QDialog):
             return
         if self.store.prefs.set_header_show(key, on):
             self.header_changed.emit(key)
+
+    def _on_speaker_bar(self, on: bool) -> None:
+        """快捷语音指令条的显示开关。只写偏好 + 发信号，显不显示是主窗口的事。"""
+        if self._loading:
+            return
+        if self.store.prefs.set_speaker_bar(on):
+            self.speaker_bar_changed.emit(on)
 
     def _on_mode_picked(self, key: str) -> None:
         """明暗档：保留当前背景预设，只换骨架与对应档的底色。"""

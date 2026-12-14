@@ -385,6 +385,8 @@ def _no_persist() -> None:
               "version", "card_styles", "home_order", "room_order", "device_order",
               "scene_order", "hidden", "hidden_scenes", "hidden_collapsed",
               "speaker_command_did", "speaker_silent",
+              # 快捷语音指令条显隐（2026-12-15）
+              "speaker_bar",
               "close_to_tray", "start_in_tray", "last_page",
               "last_home", "last_room", "restore_last_page", "layout",
               # 耗材页（2026-11-18）：监控项清单 + 排序方式 + 整页的卡片样式

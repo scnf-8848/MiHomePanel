@@ -419,8 +419,11 @@ class MainWindow(QMainWindow):
         band_row.addWidget(self.speaker_bar)
         right_col.addWidget(band)
         #: 说话条所在的那条横带。功能区页面会整条藏起来（不是只藏输入框），
-        #: 页面因此能顶到窗口上沿；回卡片墙时再显示。
+        #: 页面因此能顶到窗口上沿；回卡片墙时再显示。设置 → 外观 → 快捷语音指令
+        #: 也能把它整条关掉（``_sync_band``）。
         self._band = band
+        # 启动时初始在卡片墙：这条横带先按偏好定显隐，后续切页由 ``_sync_band`` 接
+        band.setVisible(self.prefs.speaker_bar)
 
         # 中间内容区是页面宿主：默认卡片墙，功能区入口整页替换它。
         # 宿主只包住卡片墙这一层——说话条在它**外面**（上面），所以切页不会
@@ -1268,9 +1271,17 @@ class MainWindow(QMainWindow):
         if zone == "consumables":
             self.consumables_page.refresh()
         self.nav.set_active_zone(zone)
-        self._band.setVisible(index == 0)
+        self._sync_band()
         # 记录上次页面：恢复开关关掉时也照记，打开后下次启动才能回到这里
         self.prefs.set_last_page(zone or "wall")
+
+    def _sync_band(self) -> None:
+        """指令条横带显不显示 = 当前在卡片墙 **且** 用户没在设置里关掉它。
+
+        页面切换与设置里的显示开关都走这里，免得两处各写一遍、关掉后一切页又冒出来。
+        """
+        on_wall = self.pages.currentIndex() == 0
+        self._band.setVisible(on_wall and self.prefs.speaker_bar)
 
     def _on_room_selected(self, home: str, room: str) -> None:
         # 房间 = 卡片墙的入口：从任何功能区页面点回来都先回墙，再只留那一间
@@ -1848,6 +1859,8 @@ class MainWindow(QMainWindow):
         # 顶栏三块胶囊的开关：设置页只写偏好，画不画由这里重算一遍——
         # 顶栏是流式布局，少一颗要多出来的宽度得重新量（_fit_climate）
         dlg.header_changed.connect(lambda _key: self._update_header())
+        # 快捷语音指令条的显示开关：偏好已由设置页写入，这里只重算横带显隐
+        dlg.speaker_bar_changed.connect(lambda _on: self._sync_band())
         # 账号动作（退出登录 / 扫码登录）不能在设置窗口还开着的时候做：
         # 登录窗口是另一个模态窗口，套在设置里面会把模态栈搞乱。
         action = {"kind": ""}

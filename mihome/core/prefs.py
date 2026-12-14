@@ -79,7 +79,9 @@ HIDDEN_ROOM_ID = "__hidden__"
 #: 整条删掉了。老文件里留着这个键也没事，读进来直接忽略、下次保存就没了。
 #: v24（2026-12-08）新增 ``scene_collapsed``（快捷场景条按「家庭 + 房间」记收起态，
 #: 只存 True）。老文件缺这个键 = 全部展开，不用迁移。
-PREFS_VERSION = 24
+#: v25（2026-12-15）新增 ``speaker_bar``（主窗口卡片墙上方的快捷语音指令条显隐），
+#: 默认开——老文件缺键即默认值，不用迁移。
+PREFS_VERSION = 25
 
 
 def describe_oserror(exc: OSError, target: Path | None = None) -> str:
@@ -326,6 +328,9 @@ class Prefs:
         #: 顶栏指令条「静默执行」开关。默认**关**：米家实测开着问「现在几点」
         #: 音箱一声不出，用户会以为指令没发出去（2026-11-11 定案）
         self.speaker_silent = False
+        #: 快捷语音指令条显不显示（设置 → 外观 → 快捷语音指令）。默认**开**：
+        #: 这是原有功能，关掉后卡片墙直接顶到窗口上沿
+        self.speaker_bar = True
         #: 点关闭按钮时收进托盘，见 ``CLOSE_TO_TRAY_DEFAULT``
         self.close_to_tray = CLOSE_TO_TRAY_DEFAULT
         #: 开机自启时直接进托盘、不显示窗口，见 ``START_IN_TRAY_DEFAULT``
@@ -565,6 +570,10 @@ class Prefs:
         speaker_silent = data.get("speaker_silent")
         if isinstance(speaker_silent, bool):
             self.speaker_silent = speaker_silent
+        # 只认真正的 bool：坏数据时按默认「显示」处理，别让指令条莫名消失
+        speaker_bar = data.get("speaker_bar")
+        if isinstance(speaker_bar, bool):
+            self.speaker_bar = speaker_bar
         # 摄像头声音不落盘（v8 起取消；老文件里那个键读到时直接忽略）。每次开播
         # 从静音开始，见 ``core/camera_view.py``。
         # 同上：只认真正的 bool。坏数据时"关窗就退出"是更安全的那个方向——
@@ -634,6 +643,7 @@ class Prefs:
             "header_show": dict(self.header_show),
             "speaker_command_did": self.speaker_command_did,
             "speaker_silent": self.speaker_silent,
+            "speaker_bar": self.speaker_bar,
             "close_to_tray": self.close_to_tray,
             "start_in_tray": self.start_in_tray,
             "last_page": self.last_page,
@@ -814,6 +824,16 @@ class Prefs:
         if self.shows_header(key) == on:
             return False
         self.header_show[key] = on
+        self.save()
+        return True
+
+    # -- 快捷语音指令条显隐 ------------------------------------------------
+    def set_speaker_bar(self, on: bool) -> bool:
+        """指令条显不显示（设置 → 外观 → 快捷语音指令）。没变就不写盘。"""
+        on = bool(on)
+        if on == self.speaker_bar:
+            return False
+        self.speaker_bar = on
         self.save()
         return True
 
