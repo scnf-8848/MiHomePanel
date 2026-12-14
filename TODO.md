@@ -75,7 +75,9 @@
   真要做先改 `core/camera.py` 的 `is_camera()`（现在只认 `category=="camera"`
   或型号带 camera）和监控页 / 卡片墙的选源；**回放不适用**（没存储卡）。
   4 Pro（`xiaomi.lock.s1`）规格里有 `door-lock-camera` + `live-video-streaming`
-  但**没实测**；开播前要不要自动切实时档属于**写设备**，必须先问。
+  但**没实测**；且非实时档门锁不连 Wi-Fi，切了档也要等事件唤醒联网才有画面
+  （2026-12-15 用户实测）。**不做开播前自动切实时档**（用户否决，写设备且未必有效）；
+  接入只做只读：`online` 且带视频服务才给入口，离线提示等一次事件。
   → [lock-camera-stream.md](docs/reference/lock-camera-stream.md)；
   探针 `scripts/out/probe_lock_stream.py` / `probe_lock_frame.py`（不入库）
 
