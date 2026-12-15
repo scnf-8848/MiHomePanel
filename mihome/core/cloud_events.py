@@ -9,8 +9,9 @@
   ``doorBell=true / eventType=Default / needMerge=true / sortType=DESC``，
   ``limit=20``（``limit=100`` 回 ``code=400201``），``nextTime`` 当新 ``endTime`` 翻页；
 * ``/common/app/m3u8`` 取 HLS：``#EXT-X-KEY:METHOD=AES-128`` + 每段 3–4 秒、
-  **每段都是独立的完整 mp4**（``ftyp+moov+moof+mdat+mfra``，段间 DISCONTINUITY）。
-  所以解密后按段各存一个文件，由播放窗口顺序连播，不能拼成单个 mp4；
+  **每段都是独立的 fMP4**（``ftyp+moov+(moof+mdat)×N+mfra``，各段 ``tfdt`` 从 0 开始，
+  段间 DISCONTINUITY）。解密后按段存文件，再由 ``core/fmp4_merge.py`` 重封装成
+  单个连续 fMP4（不改码流）；结构不兼容时由播放窗口退回逐段连播；
 * 免费事件短视频约保留 **72 小时**（``expireTime - createTime ≈ 3.0 天``），
   与是否 VIP 无关（``NONE_VIP`` 也有）。
 

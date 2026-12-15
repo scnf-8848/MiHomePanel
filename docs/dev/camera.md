@@ -1368,19 +1368,30 @@ producer，`QMediaPlayer` 手上还压着约 1.5 秒旧帧，画面要 1.5 秒�
   列表按 `nextTime` 翻页、去重、新→旧；下载在后台线程，`_listed` / `_clipped` /
   `_clip_progress` 三个信号带 token 回主线程，过期结果丢弃。窗口焦点/关闭后不闻不问即可，
   线程全是 daemon。主窗口收会话时 `close_all_cloud_playbacks()` 一起关。
-- **云录像分片不能拼**：每片解密后是独立完整 mp4（`moov` + 可选多组 `moof/mdat`），
-  段间不连续；按段存 `seg_NN.mp4` 顺序播，`CameraView.finished` 接下一段。
-  临时目录 `<data>/cache/lock_clips/<ns>-<token>/`，**换事件 / 关窗即 `shutil.rmtree`**
-  （含门外画面，不长期留盘）；下载线程写临时目录、主线程只在 token 对上时换 `_clip_files`。
+- **云录像分片重封装成单个连续 fMP4**（`core/fmp4_merge.py`，2026-12-16）：
+  每片解密后各自带 `ftyp+moov+(moof+mdat)×N+mfra`、`tfdt` 都从 0 开始（小米锁每片 1 组
+  `moof`、鹿客每片 2–5 组，偶有 `moov` 的 SPS 两位不同），不能按字节拼接。`fetch_clip` 仍按段
+  存 `seg_NN.mp4`，窗口后台线程用 `_prepare_clip_files` 调 `merge_fragments(files, merged.mp4)`：
+  保留首段 `ftyp+moov`，后续只留 `moof+mdat`，`mfhd` 序号全局递增，`tfdt` = 「公共段起点
+  + 段内偏移」，带 `base_data_offset` 的 `tfhd` 改写到新 moof 偏移，丢掉失效的 `mfra`。
+  **同段音视频共用一个段起点**（按该段最长轨推进；两轨同段本来差几十到一百多毫秒，
+  按轨各自累计会让声音逐段漂移）。合并成功删除 segments，窗口只播 `merged.mp4`，进度条
+  覆盖整条事件、可跨原分段拖动；`moov` 轨道签名不同（轨道号/尺寸/刻度/编码格式）或结构
+  异常则返回 `None`、保留分片走 `CameraView.finished` 逐段连播。标题文案单文件不再写
+  「第 1/1 段」，显示事件时长。临时目录 `<data>/cache/lock_clips/<ns>-<token>/`，
+  **换事件 / 关窗即 `shutil.rmtree`**（含门外画面，不长期留盘）；下载线程写临时目录、
+  主线程只在 token 对上时换 `_clip_files`。
 - **`CameraView` 的本地文件适配**：`_variant` 只对 `rtsp://` 加 `?video`；
   `_ensure_side_audio` 只对 `rtsp://` 建旁路（本地文件自带音轨）；
   `set_idle_release(None)` 把 `_idle_ms` 置 0（不自动释放），`_set_state` 与 `handoff`
   两处都加了 `_idle_ms > 0` 判断。云回放窗用 `set_auto_reconnect(0)` + `set_idle_release(None)`。
 - **纯 HTTP，不占观看位**：云事件录像不经过 go2rtc / relay，打开窗口不 `release` 详情页画面、
   也不影响正在播的实时流；`_open_cloud_playback` 里没有 `_stop_camera`。
-- 验证：`scripts/verify_lock_camera.py`（119 项：判据、`_open` 文案、解析 / m3u8 / 解密、
-  假 HTTP 翻页与下载取消、`CameraView` 本地文件、详情页建块与分流、窗口列表 / 连播 / 清理）。
-  **未真机回归**：端到端播放本次没跑，云端事件真实下载仅在此之前用探针验证到解密成 fMP4。
+- 验证：`scripts/verify_lock_camera.py`（143 项：判据、`_open` 文案、解析 / m3u8 / 解密、
+  假 HTTP 翻页与下载取消、fMP4 合并 / 双轨同步 / 回退与清理、`CameraView` 本地文件、
+  详情页建块与分流、窗口列表 / 连播 / 清理）。合并后的两台真实锁样本（小米锁 16 段
+  3.0 s、鹿客 15 段多 `moof`）在 `QMediaPlayer` 下实测起播 / 拖动 / 播到结尾无错；
+  **App 内手动端到端仍未点过**。
 
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
 

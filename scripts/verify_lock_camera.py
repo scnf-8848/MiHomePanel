@@ -8,7 +8,8 @@
      离线文案；摄像头 / 非视频设备原样；
   3. ``core/cloud_events.py``：事件解析、标签、m3u8 解析、AES 解密、翻页去重、
      分片下载、凭据缺失；
-  4. ``CameraView`` 本地文件适配：file URL 不加 ``?video``、不建旁路、可关闲置释放；
+  4. ``core/fmp4_merge.py``：fMP4 分片改 box 合并（序号 / tfdt / base 偏移 / 回退）；
+  5. ``CameraView`` 本地文件适配：file URL 不加 ``?video``、不建旁路、可关闲置释放；
   5. ``DetailDialog``：带视频服务的门锁出画面区块 + 不建云台 + 录像回放入口分流；
      灯不出；摄像头仍走原路；
   6. ``CloudPlaybackWindow``：列表分组、点击映射、分片连播、进度文案、关窗清临时目录；
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -55,12 +57,14 @@ from mihome.core.cloud_events import (  # noqa: E402
     parse_event,
     parse_m3u8,
 )
+from mihome.core.fmp4_merge import merge_fragments  # noqa: E402
 from mihome.core.tree import DeviceNode  # noqa: E402
 from mihome.ui import theme  # noqa: E402
 from mihome.ui.camera_popout import CameraPopoutWindow  # noqa: E402
 from mihome.ui.camera_view import CameraView  # noqa: E402
 from mihome.ui.cloud_playback_window import (  # noqa: E402
     CloudPlaybackWindow,
+    _prepare_clip_files,
     close_all_cloud_playbacks,
 )
 from mihome.ui.detail import DetailDialog  # noqa: E402
@@ -406,6 +410,211 @@ def test_cloud_events_network() -> None:
     check("取消后不落文件", list((_TMP_ROOT / "clip-cancel").glob("*")), [])
 
 
+def _tbox(typ: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), typ) + payload
+
+
+def _test_trak(tid: int, timescale: int, codec: bytes, handler: bytes = b"vide") -> bytes:
+    tkhd = bytearray(84)
+    struct.pack_into(">I", tkhd, 12, tid)
+    struct.pack_into(">II", tkhd, 76, 1920 << 16, 1080 << 16)
+    mdhd = bytearray(24)
+    struct.pack_into(">I", mdhd, 12, timescale)
+    hdlr = bytes(8) + handler + bytes(12)
+    stsd = bytes(8) + struct.pack(">I4s", 16, codec)
+    stbl = _tbox(b"stbl", _tbox(b"stsd", stsd))
+    minf = _tbox(b"minf", stbl)
+    mdia = _tbox(b"mdia", _tbox(b"mdhd", bytes(mdhd)) + _tbox(b"hdlr", hdlr) + minf)
+    return _tbox(b"trak", _tbox(b"tkhd", bytes(tkhd)) + mdia)
+
+
+def _test_moov(codec: bytes = b"hvc1", timescale: int = 90000) -> bytes:
+    trak = _test_trak(1, timescale, codec)
+    trex = _tbox(b"trex", bytes(4) + struct.pack(">IIIII", 1, 1, 0, 0, 0))
+    return _tbox(b"moov", trak + _tbox(b"mvex", trex))
+
+
+def _test_moov_two() -> bytes:
+    traks = _test_trak(1, 1000, b"hvc1", b"vide") + _test_trak(2, 500, b"mp4a", b"soun")
+    trex1 = _tbox(b"trex", bytes(4) + struct.pack(">IIIII", 1, 1, 0, 0, 0))
+    trex2 = _tbox(b"trex", bytes(4) + struct.pack(">IIIII", 2, 1, 0, 0, 0))
+    return _tbox(b"moov", traks + _tbox(b"mvex", trex1 + trex2))
+
+
+def _test_moof(seq: int, bmdt: int, durations: list[int], base_off: int) -> tuple[bytes, bytes]:
+    n = len(durations)
+    entries = b"".join(struct.pack(">II", d, 4) for d in durations)
+
+    def build(data_off: int) -> bytes:
+        mfhd = _tbox(b"mfhd", bytes(4) + struct.pack(">I", seq))
+        tfhd = _tbox(
+            b"tfhd",
+            struct.pack(">II", 0x39, 1) + struct.pack(">qIII", base_off, 0, 0, 0),
+        )
+        tfdt = _tbox(b"tfdt", b"\x01\x00\x00\x00" + struct.pack(">Q", bmdt))
+        trun = _tbox(
+            b"trun", struct.pack(">II", 0x301, n) + struct.pack(">i", data_off) + entries
+        )
+        traf = _tbox(b"traf", tfhd + tfdt + trun)
+        return _tbox(b"moof", mfhd + traf)
+
+    moof = build(0)
+    moof = build(len(moof) + 8)
+    return moof, _tbox(b"mdat", bytes([seq & 0xFF]) * (n * 4))
+
+
+def _test_segment(specs: list[tuple[int, int, list[int]]], *, codec: bytes = b"hvc1") -> bytes:
+    out = _tbox(b"ftyp", b"isom" + bytes(4) + b"isom") + _test_moov(codec)
+    for seq, bmdt, durations in specs:
+        moof, mdat = _test_moof(seq, bmdt, durations, 1290)
+        out += moof + mdat
+    return out + _tbox(b"mfra", bytes(16))
+
+
+def _top_boxes(data: bytes) -> list[tuple[bytes, int, int]]:
+    out: list[tuple[bytes, int, int]] = []
+    pos = 0
+    while pos + 8 <= len(data):
+        size, typ = struct.unpack(">I4s", data[pos : pos + 8])
+        if size < 8 or pos + size > len(data):
+            break
+        out.append((typ, pos, pos + size))
+        pos += size
+    return out
+
+
+def _moof_fields(moof: bytes) -> tuple[int, int, int]:
+    """取 moof 的 (mfhd seq, tfdt bmdt, tfhd base_data_offset)。"""
+    seq = bmdt = base = 0
+    pos = 8
+    while pos + 8 <= len(moof):
+        size, typ = struct.unpack(">I4s", moof[pos : pos + 8])
+        ps = pos + 8
+        if typ == b"traf":
+            sub = ps
+            while sub + 8 <= pos + size:
+                ssize, styp = struct.unpack(">I4s", moof[sub : sub + 8])
+                sps = sub + 8
+                if styp == b"tfhd":
+                    base = struct.unpack(">q", moof[sps + 8 : sps + 16])[0]
+                elif styp == b"tfdt":
+                    bmdt = struct.unpack(">Q", moof[sps + 4 : sps + 12])[0]
+                sub += ssize
+        elif typ == b"mfhd":
+            seq = struct.unpack(">I", moof[ps + 4 : ps + 8])[0]
+        pos += size
+    return seq, bmdt, base
+
+
+def test_fmp4_merge() -> None:
+    print("\n4b) fMP4 分片重封装（合并连续播放）")
+    work = _TMP_ROOT / "merge"
+    work.mkdir(parents=True, exist_ok=True)
+    seg0 = work / "s0.mp4"
+    seg1 = work / "s1.mp4"
+    seg0.write_bytes(
+        _test_segment([(1, 9, [1000, 2000]), (7, 9, [500])])
+    )  # 多 moof（鹿客形态）
+    seg1.write_bytes(_test_segment([(4, 9, [1250, 1250])]))
+    out = merge_fragments([seg0, seg1], work / "merged.mp4")
+    check_true("合并成功", out is not None and out.exists())
+    assert out is not None
+    data = out.read_bytes()
+    boxes = _top_boxes(data)
+    check("顶层只剩一组 ftyp/moov + 3 组 moof/mdat", [t for t, _s, _e in boxes][:2],
+          [b"ftyp", b"moov"])
+    check("无 mfra", any(t == b"mfra" for t, _s, _e in boxes), False)
+    check("防空行合并未丢包", [t for t, _s, _e in boxes][2:],
+          [b"moof", b"mdat"] * 3)
+    prefix = _tbox(b"ftyp", b"isom" + bytes(4) + b"isom") + _test_moov()
+    check_true("输出以第一段 ftyp+moov 开头", data.startswith(prefix))
+    moofs = [(s, e) for t, s, e in boxes if t == b"moof"]
+    fields = [_moof_fields(data[s:e]) for s, e in moofs]
+    check("moof 序号全局递增", [f[0] for f in fields], [1, 2, 3])
+    check("tfdt 按轨道时长累加", [f[1] for f in fields], [0, 3000, 3500])
+    check("base_data_offset 改写到新 moof 偏移", [f[2] for f in fields],
+          [s for s, _e in moofs])
+    mdats = [data[s + 8 : e] for t, s, e in boxes if t == b"mdat"]
+    check("mdat 内容原样保留", mdats, [b"\x01" * 8, b"\x07" * 4, b"\x04" * 8])
+
+    # 结构不兼容：moov 轨道签名不同 → 返回 None，不产出文件
+    bad = work / "bad";
+    bad.write_bytes(_test_segment([(1, 9, [1000])], codec=b"avc1"))
+    fallback_out = work / "bad_merged.mp4"
+    check("编码格式不一致回退", merge_fragments([seg0, bad], fallback_out), None)
+    check("回退不留半成品", fallback_out.exists(), False)
+    check("截断分片回退", merge_fragments([seg0], work / "none.mp4"), None)
+    broken = work / "trunc.mp4"
+    broken.write_bytes(seg1.read_bytes()[:20])
+    check("损坏分片回退", merge_fragments([seg0, broken], work / "broken.mp4"), None)
+
+    # 音视频同步：同段两轨共用一个段起点（否则短轨逐段累计会让声音越漂越远）
+    def two_track_seg(seq: int, v_ticks: int, a_ticks: int) -> bytes:
+        trafs = bytearray()
+        for tid, ticks in ((1, v_ticks), (2, a_ticks)):
+            tfhd = _tbox(
+                b"tfhd",
+                struct.pack(">II", 0x39, tid) + struct.pack(">qIII", 1294, 0, 0, 0),
+            )
+            tfdt = _tbox(b"tfdt", b"\x01\x00\x00\x00" + struct.pack(">Q", 999))
+            trun = _tbox(
+                b"trun",
+                struct.pack(">II", 0x301, 1) + struct.pack(">i", 0)
+                + struct.pack(">II", ticks, 4),
+            )
+            trafs += _tbox(b"traf", tfhd + tfdt + trun)
+        moof = _tbox(b"moof", _tbox(b"mfhd", bytes(4) + struct.pack(">I", seq)) + bytes(trafs))
+        return moof + _tbox(b"mdat", bytes(4 * seq))
+
+    m0 = work / "m0.mp4"
+    m1 = work / "m1.mp4"
+    head = _tbox(b"ftyp", b"isom" + bytes(4) + b"isom") + _test_moov_two()
+    m0.write_bytes(head + two_track_seg(1, 3000, 1200))  # 3.0s / 2.4s
+    m1.write_bytes(head + two_track_seg(1, 2000, 800))  # 2.0s / 1.6s
+    two_out = merge_fragments([m0, m1], work / "two.mp4")
+    check_true("双轨合并成功", two_out is not None)
+    assert two_out is not None
+    tdata = two_out.read_bytes()
+    tboxes = _top_boxes(tdata)
+    tmoofs = [(s, e) for t, s, e in tboxes if t == b"moof"]
+    vals = {1: [], 2: []}
+    for s, e in tmoofs:
+        pos = s + 8
+        while pos < e:
+            size, typ = struct.unpack(">I4s", tdata[pos : pos + 8])
+            if typ == b"traf":
+                sub = pos + 8
+                while sub < pos + size:
+                    ssize, styp = struct.unpack(">I4s", tdata[sub : sub + 8])
+                    sps = sub + 8
+                    if styp == b"tfhd":
+                        tid = struct.unpack(">I", tdata[sps + 4 : sps + 8])[0]
+                    elif styp == b"tfdt":
+                        vals[tid].append(struct.unpack(">Q", tdata[sps + 4 : sps + 12])[0])
+                    sub += ssize
+            pos += size
+    check("视频段起点按最长轨推进", vals[1], [0, 3000])
+    check("音频第二段与视频同起点（不按自身 1200 累加）", vals[2], [0, 1500])
+
+    # 窗口准备步骤：合并成功删分片；失败保留分片
+    p0 = work / "p0.mp4"
+    p1 = work / "p1.mp4"
+    p0.write_bytes(seg0.read_bytes())
+    p1.write_bytes(seg1.read_bytes())
+    prepared = _prepare_clip_files([p0, p1], work / "prep-ok")
+    check("准备步骤只留一个合并文件", len(prepared), 1)
+    check("合并文件名", prepared[0].name, "merged.mp4")
+    check("成功后清掉原始分片", [p0.exists(), p1.exists()], [False, False])
+    q0 = work / "q0.mp4"
+    q1 = work / "q1.mp4"
+    q0.write_bytes(seg0.read_bytes())
+    q1.write_bytes(bad.read_bytes())
+    kept = _prepare_clip_files([q0, q1], work / "prep-fail")
+    check("失败时保留原分片", kept, [q0, q1])
+    single = [work / "only.mp4"]
+    check("单分片不合并", _prepare_clip_files(single, work / "prep-single"), single)
+
+
 def test_camera_view_local_file() -> None:
     print("\n5) CameraView 本地文件适配")
     check(
@@ -594,6 +803,18 @@ def test_cloud_window(app: QApplication) -> None:
         check_true("末段播完显示结束", "播放结束" in win._status.text(), win._status.text())
         check("末段后不再重播", len(played), 2)
 
+        # 合并成单文件后：直接播一个文件，文案不再显示「第 1/1 段」
+        single = clip_dir / "merged.mp4"
+        single.write_bytes(b"\x00\x00\x00\x18ftypisom" + bytes(32))
+        played.clear()
+        win._last_event = ev1
+        win._on_clipped(win._clip_token, [single], "")
+        check("单文件播放地址", played, [single.as_uri()])
+        check("单文件不显示段号", win._playing_text(),
+              f"{ev1.time_text} · 有人经过 · {ev1.duration_text}")
+        win._on_view_finished()
+        check_true("单文件播完显示结束", "播放结束" in win._status.text(), win._status.text())
+
         # 下载失败：占位页显示原因
         win._on_clipped(win._clip_token, [], "下载录像失败：超时")
         check("下载失败文案", win._placeholder.text(), "下载录像失败：超时")
@@ -625,6 +846,7 @@ def main() -> int:
     test_camera_open_errors()
     test_cloud_events_parsing()
     test_cloud_events_network()
+    test_fmp4_merge()
     test_camera_view_local_file()
     test_detail_dialog(app)
     test_cloud_window(app)

@@ -6,8 +6,9 @@
 
 * **不占观看位、不动 go2rtc / relay**：云录像走纯 HTTP（``core/cloud_events.py``），
   和实时取流是两条独立的路；打开这个窗口不会掐掉详情页正在看的实时画面。
-* 一条事件在云端是若干**独立的完整 mp4 分片**（每段 3–4 秒，段间不连续），
-  解密后按段存临时文件，播完一段自动接下段（不是改码流，是换本地文件）。
+* 一条事件在云端是若干**独立 fMP4 分片**（每段 3–4 秒，各自的 ``tfdt`` 从 0 开始），
+  解密后先按 box 重新封装成一个连续 ``merged.mp4``（``core/fmp4_merge.py``）再播，
+  不再逐段切文件、没有段间闪烁；结构不兼容时退回按段存文件自动连播。
 * 临时文件放 ``<data>/cache/lock_clips/``，换事件 / 关窗即清（含门外画面，
   不长期留在盘上）。
 """
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from ..core import paths
 from ..core.cloud_events import CloudError, CloudEvent, CloudEvents
+from ..core.fmp4_merge import merge_fragments
 from . import theme
 from .camera_view import CameraView
 from .chrome import TitleBar, WindowFrame
@@ -83,6 +85,24 @@ def _day_label(day: str) -> str:
         return day
     return f"{day[5:]} {_WEEKDAYS[date.weekday()]}"
 
+
+def _prepare_clip_files(files: list[Path], clip_dir: Path) -> list[Path]:
+    """多段分片合并成一个连续 mp4；合并失败 / 单段时原样返回分片列表。"""
+    if len(files) <= 1:
+        return files
+    try:
+        clip_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    merged = merge_fragments(files, clip_dir / "merged.mp4")
+    if merged is None:
+        return files
+    for old in files:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return [merged]
 
 class CloudPlaybackWindow(QWidget):
     """一台门锁的云端事件录像窗口。"""
@@ -457,6 +477,9 @@ class CloudPlaybackWindow(QWidget):
                 progress=progress,
                 cancel=cancel,
             )
+            if cancel():
+                raise CloudError("已取消", "cancelled")
+            files = _prepare_clip_files(files, clip_dir)
         except CloudError as exc:
             self._clipped.emit(token, [], str(exc))
         except Exception as exc:  # noqa: BLE001 - 写盘 / 解密异常都给一句人话
@@ -501,7 +524,10 @@ class CloudPlaybackWindow(QWidget):
         event = self._last_event
         if event is None:
             return ""
-        total = max(1, len(self._clip_files))
+        if len(self._clip_files) <= 1:
+            # 合并后的整条文件（或本来就一段）：不显示没有意义的「第 1/1 段」
+            return f"{event.time_text} · {event.label} · {event.duration_text}"
+        total = len(self._clip_files)
         return f"{event.time_text} · {event.label} · 第 {self._seg + 1}/{total} 段"
 
     def _on_view_state(self, state: str) -> None:

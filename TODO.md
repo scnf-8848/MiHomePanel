@@ -145,14 +145,16 @@
   再点播放」）/ `LOCK_OFFLINE_MESSAGE`；`DeviceNode.video_capable` 由 `store._text_spec` 填；
   `_open` 放行 `video_capable` 且**不自动切档**。详情页门锁建画面区块但不建云台盘
   （`_device_is_camera` 为假），回放分流 `_open_cloud_playback` → 新窗口
-  `ui/cloud_playback_window.py`（左侧天/事件列表 + 右侧 `CameraView` 播下载解密的本地分片）。
+  `ui/cloud_playback_window.py`（左侧天/事件列表 + 右侧 `CameraView` 播本地文件）。
   新增 `core/cloud_events.py`：xiaomiio 换票（新 ssecurity 做 RC4 签名）、`eventlist` 翻页
   （`limit=20`、`nextTime` 当 `endTime`、去重）、`m3u8` 解析、AES-128-CBC 解密、分片下载
-  （取消 / 进度）；每片解密后是**独立完整 mp4**，按段存 `seg_NN.mp4` 顺序连播，临时目录
-  `<data>/cache/lock_clips/<ns>-<token>/` 换事件/关窗即清，`close_all_cloud_playbacks()` 收尾。
+  （取消 / 进度）；每片解密后是独立 fMP4，由 `core/fmp4_merge.py` 重封装成单个连续
+  `merged.mp4`（公共段起点、`tfdt`/`base_data_offset` 重写，不兼容回退分片顺序连播），
+  临时目录 `<data>/cache/lock_clips/<ns>-<token>/` 换事件/关窗即清，`close_all_cloud_playbacks()` 收尾。
   `CameraView` 适配本地文件（`_variant` / `_ensure_side_audio` 只认 `rtsp://`、
-  `set_idle_release(None)`）。新增门禁 `scripts/verify_lock_camera.py`（119 项，离线假 HTTP +
-  假播放器）；ruff 与全套 78 个 verify 全过。**未跑真机播放**。
+  `set_idle_release(None)`）。新增门禁 `scripts/verify_lock_camera.py`（143 项，离线假 HTTP +
+  假播放器；含 fMP4 合并/双轨同步/回退）；ruff 与全套 78 个 verify 全过。合并用两台真实锁
+  样本在 `QMediaPlayer` 离线实测可播/可拖/到结尾；**App 内手动端到端未点过**。
   调研结论与落地细节：`docs/reference/lock-camera-stream.md` §4（索引已移「已落地」）、
   `docs/dev/camera.md`「门锁画面：详情页实时 + 云端事件回放」、`docs/dev/ui.md` 同节摘要。
 
