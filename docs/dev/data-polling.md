@@ -435,3 +435,28 @@ python scripts/device_history.py --changes --since 7  # 最近 7 天的变更
 **验证**：`scripts/verify_device_catalog.py`（26 项）覆盖白名单（假数据塞满敏感字段
 再搜落盘文件）、空值不算变更、新增/移除、采集不完整时记 suspect 且不缩水、空列表不
 误删、坏 JSON 留档、变更流坏行跳过。全程用临时目录，不碰真实档案。
+
+## 云端请求超时：给上游会话兜底（2026-12-15 事故修复）
+
+- 事故：程序 20:02 启动后只留一条到小米云的 TCP 连接（20:02:05 建立、一直
+  Established），日志在 20:12 之后不再刷新，刷新一直显示「正在刷新设备列表…」、
+  发送指令也全部没有反应，但界面还能响应（`prefs.log` 仍在写）。
+- 根因：上游 `mijiaAPI._request` 的 `session.post(url, data=params)` **没有
+  timeout**（requests 默认无限等待）；`core/jobs.py` 的 `SerialWorker` 只有**一条**
+  后台线程串行跑全部云端调用。只要一条请求的 TCP 连接僵住，worker 永远不返回，
+  后续的拓扑刷新、轮询、写指令全部排在队列里——不是云端不通（另起进程用同一份
+  凭据 `Client.available` 0.3 s、`load_topology` 1.4 s 都正常）。
+- 修法（`core/api.py`）：`Client.__init__` 调 `install_request_timeout(api)`，
+  默认超时 `REQUEST_TIMEOUT=(5.0, 20.0)` 秒（连接 / 读取）：
+  - `_wrap_session_timeout(session)` 覆盖实例的 `request()`，`post/get` 都经过它；
+    调用方显式传的 timeout 不覆盖，`timeout=None` 视为无限等待也换成默认值。
+  - 同时包住 `api._init_session`：登录 / 换 token 会重建 `requests.Session`，
+    重建后的新会话再次自动带上超时，标记 `_mihome_timeout_armed` 防重复包装。
+  - `api._get_location` 里那条不走 session 的裸 `requests.get(serviceLogin)`
+    也换成带超时的版本，否则 token 刷新时仍可能卡死队列。
+- 超时后 `requests.Timeout` 从 worker 的任务抛出，`_run` 记入 `done.error` 并继续
+  下一个任务；`Store._on_loaded` 把 `loading` 复位并显示「加载失败：…」，
+  不会永久停在「正在刷新」。
+- 门禁：`scripts/verify_network_timeout.py`（14 项）用假 Session / 假 API 验默认
+  超时注入、幂等、会话重建后仍生效、Client 接线、worker 超时后继续；反向验证去掉
+  `Client` 里的安装调用 → 1 项 FAIL。

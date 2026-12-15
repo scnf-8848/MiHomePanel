@@ -34,6 +34,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib import parse
+
+import requests
 
 from mijiaAPI import mijiaAPI
 from mijiaAPI.errors import APIError, ERROR_CODE
@@ -88,6 +91,97 @@ DEFAULT_MUTE = 3.0  # 写入后忽略回读的秒数
 
 #: 请求语言。**必须显式指定**，不能交给 mijiaAPI 去猜——见 :func:`apply_locale`。
 API_LOCALE = "zh_CN"
+
+#: 云端请求超时（连接, 读取）秒。上游 mijiaAPI 的 ``session.post`` **没有 timeout**
+#: （requests 默认无限等待）；本程序所有云端调用又排在单线程 ``SerialWorker`` 里，
+#: 只要一条 TCP 连接僵住（2026-12-15 实测：进程卡在一条 20:02 建好的连接上，
+#: 4 小时不返回），刷新和卡片指令就全部永久排队。给会话加上默认超时后，卡住的
+#: 请求会在 20 秒内抛 ``requests.Timeout``，worker 记错误并继续跑下一个任务。
+REQUEST_CONNECT_TIMEOUT = 5.0
+REQUEST_READ_TIMEOUT = 20.0
+REQUEST_TIMEOUT = (REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT)
+
+
+def _wrap_session_timeout(session: Any, timeout: tuple[float, float] = REQUEST_TIMEOUT) -> None:
+    """给一个 ``requests.Session`` 的 ``request()`` 装默认超时（已装过就跳过）。
+
+    改实例的 ``request`` 而不是子类：上游 ``session.post/get`` 都走
+    ``self.request``，实例属性覆盖类方法对它们已经生效；调用方自己显式传了
+    ``timeout`` 时尊重调用方（但 ``timeout=None`` 仍按无限等待处理，要换掉）。
+    """
+    if getattr(session, "_mihome_timeout", None) == timeout:
+        return
+    original = getattr(session, "request", None)
+    if not callable(original):
+        return
+
+    def request(method: str, url: str, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = timeout
+        return original(method, url, **kwargs)
+
+    session.request = request
+    session._mihome_timeout = timeout  # type: ignore[attr-defined]  # noqa: SLF001
+
+
+def install_request_timeout(api: Any, timeout: tuple[float, float] = REQUEST_TIMEOUT) -> None:
+    """给上游 ``mijiaAPI`` 实例装请求超时，并让它以后重建的会话也带上。
+
+    ``mijiaAPI`` 在登录成功 / 换 token 后会调 ``_init_session()`` 换一个新的
+    ``requests.Session``——只包当前会话的话，一次刷新 token 就会丢超时。
+    这里同时包住 ``_init_session``，每次重建后再包一次。
+    另外 ``_get_location`` 里有一条裸 ``requests.get(serviceLogin)`` 不走会话，
+    也顺手包成带超时的版本，否则 token 刷新时仍可能把 worker 卡死。
+    """
+    if getattr(api, "_mihome_timeout_armed", None) == timeout:
+        return
+    session = getattr(api, "session", None)
+    if session is not None:
+        _wrap_session_timeout(session, timeout)
+
+    init_session = getattr(api, "_init_session", None)
+    if callable(init_session):
+        def _init_with_timeout(*args: Any, **kwargs: Any) -> None:
+            init_session(*args, **kwargs)
+            new_session = getattr(api, "session", None)
+            if new_session is not None:
+                _wrap_session_timeout(new_session, timeout)
+
+        api._init_session = _init_with_timeout  # type: ignore[method-assign]
+
+    get_location = getattr(api, "_get_location", None)
+    if callable(get_location) and getattr(api, "_mihome_location_timed", False) is False:
+        def _get_location_with_timeout() -> dict[str, Any]:
+            auth = getattr(api, "auth_data", {}) or {}
+            headers = {
+                "User-Agent": api.user_agent,
+                "Connection": "keep-alive",
+                "Accept-Encoding": "gzip",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Cookie": f"deviceId={api.deviceId};"
+                          f"pass_o={api.pass_o};"
+                          f"passToken={auth.get('passToken', '')};"
+                          f"userId={auth.get('userId', '')};"
+                          f"cUserId={auth.get('cUserId', '')};"
+                          f"uLocale={api.locale};",
+            }
+            service_ret = requests.get(api.service_login_url, headers=headers, timeout=timeout)
+            service_data = api._handle_ret(service_ret, verify_code=False)
+            location = service_data["location"]
+            if service_data.get("code") == 0:
+                ret = api.session.get(location)
+                if ret.status_code == 200 and ret.text == "ok":
+                    cookies = api.session.cookies.get_dict()
+                    auth.update(cookies)
+                    auth["ssecurity"] = service_data["ssecurity"]
+                    return {"code": 0, "message": "刷新Token成功"}
+            location_data = parse.parse_qs(parse.urlparse(location).query)
+            return {k: v[0] for k, v in location_data.items()}
+
+        api._get_location = _get_location_with_timeout  # type: ignore[method-assign]
+        api._mihome_location_timed = True
+
+    api._mihome_timeout_armed = timeout
 
 
 def apply_locale(api: mijiaAPI, locale: str = API_LOCALE) -> None:
@@ -483,6 +577,8 @@ class Client:
         # 中文界面就得用中文设备名。上游按系统 locale 猜，中文 Windows 上猜出来
         # 的是一个非法串，服务端回退英文（详见 apply_locale 的注释）。
         apply_locale(self._api)
+        # 上游 requests 调用没有 timeout：不装超时，单线程队列遇到僵死连接就整程序卡死
+        install_request_timeout(self._api)
         self.capabilities = CapabilityBook()
         #: 轮询健康账本。记账点在请求层——只有这里拿得到原始错误码与异常文本，
         #: 再往上（``Store``）异常已经变成空 dict 了。
