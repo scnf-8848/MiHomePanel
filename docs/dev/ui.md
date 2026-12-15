@@ -679,7 +679,8 @@ FanBody._make    ─┘                    │                    │
 门锁（品类 `lock`、规格带 `p2p-stream` / `video-doorbell` / `door-lock-camera`）的详情页
 **不论档位**都出「实时画面」区块，但**不建云台盘**（`_ptz_host` / `_ptz` 只为摄像头建，
 `_stop_camera` 等调用先判空）；「录像回放」按钮走 `_open_cloud_playback()`，开
-`CloudPlaybackWindow`（左侧天/事件列表 + 右侧 `CameraView` 播本地分片），不碰存储卡回放窗。
+`CloudPlaybackWindow`（左侧天/事件列表 + 右侧 `CameraView` 播本地分片），不碰存储卡回放窗；
+点画面弹出独立窗口时传 `allow_ptz=False`，窗口左下角不建云台圆盘。
 细节（分片连播、临时目录清理、`CameraView` 本地文件适配）见 `docs/dev/camera.md`
 「门锁画面：详情页实时 + 云端事件回放」。
 

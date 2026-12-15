@@ -1354,6 +1354,10 @@ producer，`QMediaPlayer` 手上还压着约 1.5 秒旧帧，画面要 1.5 秒�
   不看 `mode` / `online`）。门锁**不建云台盘**：`_ptz_host` / `_ptz` 只在 `is_cam` 时建，
   `_camera_open_worker` 也只给摄像头探 `ptz_supported()`，`_ptz` 相关的调用都先判空。
   `_device_is_camera` 记这台是不是摄像头品类，决定回放走哪条路。
+  **独立窗口（`CameraPopoutWindow`）也不建云台圆盘**：`_toggle_camera_popout` 把
+  `allow_ptz=self._device_is_camera` 传进去，`_ensure_ptz` 见 `allow_ptz=False` 直接返回
+  （连 `ptz_supported()` 都不探）——用户 2026-12-16 报「门锁播放器弹出的独立窗口左下角
+  仍有云台圆盘」，就是这里没跟着详情页的 `if is_cam:` 一起收。
 - **录像回放分流**：`_open_playback` 在 `_device_is_camera` 为假时转
   `_open_cloud_playback()`，建 `CloudPlaybackWindow`（`parent=self`，同一个详情页只开一个，
   重复点击只提到前面；关窗清引用，详情页关闭时 `_stop_camera` 一并关掉）。
@@ -1374,7 +1378,7 @@ producer，`QMediaPlayer` 手上还压着约 1.5 秒旧帧，画面要 1.5 秒�
   两处都加了 `_idle_ms > 0` 判断。云回放窗用 `set_auto_reconnect(0)` + `set_idle_release(None)`。
 - **纯 HTTP，不占观看位**：云事件录像不经过 go2rtc / relay，打开窗口不 `release` 详情页画面、
   也不影响正在播的实时流；`_open_cloud_playback` 里没有 `_stop_camera`。
-- 验证：`scripts/verify_lock_camera.py`（114 项：判据、`_open` 文案、解析 / m3u8 / 解密、
+- 验证：`scripts/verify_lock_camera.py`（119 项：判据、`_open` 文案、解析 / m3u8 / 解密、
   假 HTTP 翻页与下载取消、`CameraView` 本地文件、详情页建块与分流、窗口列表 / 连播 / 清理）。
   **未真机回归**：端到端播放本次没跑，云端事件真实下载仅在此之前用探针验证到解密成 fMP4。
 

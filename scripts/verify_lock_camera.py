@@ -57,6 +57,7 @@ from mihome.core.cloud_events import (  # noqa: E402
 )
 from mihome.core.tree import DeviceNode  # noqa: E402
 from mihome.ui import theme  # noqa: E402
+from mihome.ui.camera_popout import CameraPopoutWindow  # noqa: E402
 from mihome.ui.camera_view import CameraView  # noqa: E402
 from mihome.ui.cloud_playback_window import (  # noqa: E402
     CloudPlaybackWindow,
@@ -478,6 +479,19 @@ def test_detail_dialog(app: QApplication) -> None:
         dlg.close()
         check("详情页关闭一并收掉云回放窗口", dlg._cloud_win, None)
 
+        # 独立窗口（画面右上角弹出）：门锁不建云台圆盘，也不探云台能力
+        orig_probe = CameraPopoutWindow._probe_ptz
+        CameraPopoutWindow._probe_ptz = lambda self: None  # type: ignore[method-assign]
+        try:
+            dlg._toggle_camera_popout()
+            pop = dlg._cam_popout
+            check_true("门锁弹到独立窗口", pop is not None)
+            check("门锁独立窗口不建云台盘", getattr(pop, "_ptz", "x"), None)
+            check("门锁独立窗口不探云台能力", getattr(pop, "_ptz_ok", "x"), None)
+            pop.close()
+        finally:
+            CameraPopoutWindow._probe_ptz = orig_probe  # type: ignore[method-assign]
+
         # 灯：不出画面区块、没有录像回放按钮
         lamp, _s2, _st2 = _dialog_for(app, "light")
         check("灯没有画面控件", lamp.camera_view, None)
@@ -489,6 +503,16 @@ def test_detail_dialog(app: QApplication) -> None:
         check_true("摄像头有画面控件", camdlg.camera_view is not None)
         check("摄像头标记为摄像头品类", camdlg._device_is_camera, True)
         check_true("摄像头仍有云台盘", camdlg._ptz is not None)
+        orig_probe2 = CameraPopoutWindow._probe_ptz
+        CameraPopoutWindow._probe_ptz = lambda self: None  # type: ignore[method-assign]
+        try:
+            camdlg._toggle_camera_popout()
+            cpop = camdlg._cam_popout
+            check_true("摄像头弹到独立窗口", cpop is not None)
+            check_true("摄像头独立窗口仍有云台盘", getattr(cpop, "_ptz", None) is not None)
+            cpop.close()
+        finally:
+            CameraPopoutWindow._probe_ptz = orig_probe2  # type: ignore[method-assign]
         camdlg.close()
     finally:
         CloudPlaybackWindow.reload = orig_reload  # type: ignore[method-assign]

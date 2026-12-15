@@ -74,12 +74,15 @@ class CameraPopoutWindow(QWidget):
         did: str = "",
         accent: str = "",
         online_provider: Callable[[], bool] | None = None,
+        allow_ptz: bool = True,
     ) -> None:
         super().__init__(parent, Qt.Window)
         self._view = view
         self._p = palette
         self._did = did
         self._accent = accent
+        #: 门锁等非摄像头设备没有云台：整块方向盘不建、也不去探能力（2026-12-16）
+        self._allow_ptz = allow_ptz
         #: 详情页关掉后没人轮询设备状态，独立窗口自己隔一会儿问一次
         self._online = online_provider
         self._net = QTimer(self)
@@ -253,7 +256,7 @@ class CameraPopoutWindow(QWidget):
         探测要在后台做：``ptz_supported()`` 是一条 HTTP，未命中缓存时最长 0.8 秒；
         开窗不能为了一个可能根本不存在的控件卡这么久。
         """
-        if self._ptz is not None or not self._did:
+        if self._ptz is not None or not self._did or not self._allow_ptz:
             return
         self._ptz = PtzPad(
             self._did,

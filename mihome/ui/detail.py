@@ -1074,6 +1074,7 @@ class DetailDialog(QDialog):
                 did=did,
                 accent=self._accent,
                 online_provider=online,
+                allow_ptz=self._device_is_camera,
             )
         self._cam_popout.present()
 

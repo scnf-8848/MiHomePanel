@@ -147,7 +147,9 @@ miss_get_vendor（云端拿 P2P 授权）
    `is_camera(...) or has_video_services(self.state.spec)`——**不看档位 / 在线状态**，
    门锁永远出画面区块，点播放才取流（和其它画面一样不自动起流）。门锁**不建云台盘**
    （`_ptz_host` / `_ptz` 只有摄像头建），`_camera_open_worker` 也只给摄像头探
-   `ptz_supported()`；`_device_is_camera` 记这台是不是摄像头品类。
+   `ptz_supported()`；`_device_is_camera` 记这台是不是摄像头品类。点画面弹出独立窗口
+   （`CameraPopoutWindow`）时同样不建云台圆盘：`allow_ptz=self._device_is_camera`，
+   为假时 `_ensure_ptz` 直接返回、不探能力（2026-12-16 用户报修）。
 4. **录像回放**（`core/cloud_events.py` + `ui/cloud_playback_window.py`）：
    门锁的「录像回放」按钮走 `DetailDialog._open_cloud_playback()`（`_device_is_camera`
    为假就分流，不碰 `PlaybackWindow` / `0x10d`）。独立窗口 `CloudPlaybackWindow`：
@@ -161,7 +163,7 @@ miss_get_vendor（云端拿 P2P 授权）
      （含门外画面，不长期留盘）；主窗口收会话时 `close_all_cloud_playbacks()` 一并关。
    - `CameraView` 对非 `rtsp://` 地址：`_variant` 不加 `?video`、不建旁路音频
      （本地文件自带音轨）、`set_idle_release(None)` 关闲置自动释放。
-5. 验证：`scripts/verify_lock_camera.py`（114 项，离线假 HTTP + 假播放器，不碰设备）。
+5. 验证：`scripts/verify_lock_camera.py`（119 项，离线假 HTTP + 假播放器，不碰设备）。
    端到端真机播放本次**没跑**：实测数据仍只有 §2 的探针（V6 Max 实时 + 两台锁的云端事件）。
 
 ## 5. 明确没做的 / 边界

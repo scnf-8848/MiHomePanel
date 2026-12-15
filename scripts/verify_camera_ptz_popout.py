@@ -53,7 +53,9 @@ def pump(app: QApplication, seconds: float = 0.05) -> None:
     QTest.qWait(int(seconds * 1000))
 
 
-def make_popup(app: QApplication, did: str = "dev1") -> tuple[QWidget, CameraView, CameraPopoutWindow]:
+def make_popup(
+    app: QApplication, did: str = "dev1", allow_ptz: bool = True
+) -> tuple[QWidget, CameraView, CameraPopoutWindow]:
     host = QWidget()
     host.resize(560, 400)
     lay = QVBoxLayout(host)
@@ -65,7 +67,13 @@ def make_popup(app: QApplication, did: str = "dev1") -> tuple[QWidget, CameraVie
     app.processEvents()
     view._set_state(CameraView.PLAYING)
     popup = CameraPopoutWindow(
-        view, host, theme.DARK, "测试摄像头", did=did, accent="#3B82F6"
+        view,
+        host,
+        theme.DARK,
+        "测试摄像头",
+        did=did,
+        accent="#3B82F6",
+        allow_ptz=allow_ptz,
     )
     # 别真的去问 go2rtc（离屏环境里没有 go2rtc，会走 0.8s 超时）
     popup._probe_ptz = lambda: None  # type: ignore[method-assign]
@@ -210,6 +218,19 @@ def test_no_did(app: QApplication) -> None:
     host.close()
 
 
+def test_allow_ptz_false(app: QApplication) -> None:
+    print("\n-- 门锁等无云台设备：allow_ptz=False 整块不建（2026-12-16）--")
+    host, _view, popup = make_popup(app, allow_ptz=False)
+    check("allow_ptz=False 不建方向盘", popup._ptz, None)
+    popup._ptz_ok = True
+    popup._sync_ptz()
+    check("探测为真也不露", popup._ptz, None)
+    popup._ensure_ptz()
+    check("再次 _ensure_ptz 仍不建", popup._ptz, None)
+    popup.close()
+    host.close()
+
+
 def test_probe_signal(app: QApplication) -> None:
     print("\n-- 探测结果回到 UI 线程才生效 --")
     host, view, popup = make_popup(app)
@@ -257,6 +278,7 @@ def main() -> int:
     test_translucent(app)
     test_place(app)
     test_no_did(app)
+    test_allow_ptz_false(app)
     test_probe_signal(app)
     test_reopen(app)
     print(f"\n结果：{len(FAILS)} 项失败" if FAILS else "\n全部通过")

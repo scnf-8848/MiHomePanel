@@ -151,7 +151,7 @@
   （取消 / 进度）；每片解密后是**独立完整 mp4**，按段存 `seg_NN.mp4` 顺序连播，临时目录
   `<data>/cache/lock_clips/<ns>-<token>/` 换事件/关窗即清，`close_all_cloud_playbacks()` 收尾。
   `CameraView` 适配本地文件（`_variant` / `_ensure_side_audio` 只认 `rtsp://`、
-  `set_idle_release(None)`）。新增门禁 `scripts/verify_lock_camera.py`（114 项，离线假 HTTP +
+  `set_idle_release(None)`）。新增门禁 `scripts/verify_lock_camera.py`（119 项，离线假 HTTP +
   假播放器）；ruff 与全套 78 个 verify 全过。**未跑真机播放**。
   调研结论与落地细节：`docs/reference/lock-camera-stream.md` §4（索引已移「已落地」）、
   `docs/dev/camera.md`「门锁画面：详情页实时 + 云端事件回放」、`docs/dev/ui.md` 同节摘要。
