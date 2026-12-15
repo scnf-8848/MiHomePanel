@@ -257,7 +257,7 @@ def main() -> int:
     check("三种样式登记齐全", model.STYLES, ("bar", "fill", "ring"))
     check("圆环样式也能落盘", (prefs.set_consumable_style("ring"),
                           Prefs(tmp / "prefs.json").consumable_style), (True, "ring"))
-    check("偏好版本已升到 24（新增 scene_collapsed）", PREFS_VERSION, 24)
+    check("偏好版本已升到 25（新增 speaker_bar）", PREFS_VERSION, 25)
     check("删除一条", (again.remove_consumable(a.id), len(again.consumables)), (True, 1))
 
     print("\n3) 轮询：耗材属性即使没上卡片也要读到")

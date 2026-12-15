@@ -156,7 +156,21 @@
 进程 CPU，记「点第一格 → 六格全出画」的秒数；若选源栏掉帧就把 `THUMB_REFRESH_SECONDS`
 调大或改成"只更新内存、停播时才写盘"。
 
-## 最近完成（2026-11-15 ~ 12-14）
+## 最近完成（2026-11-15 ~ 12-16）
+
+- **打包 v0.2.3（2026-12-16）**：版本号 0.2.2 → 0.2.3（含 12-14/15 的消耗历史、设备名左列、
+  快捷语音指令条开关、热键误判占用修复、云端请求超时修复、枚举补齐）。起手核对
+  `dist-go2rtc/go2rtc.exe` 与 `<data>\go2rtc\go2rtc.exe` sha1 一致（`33b287b9…`，五补丁）；
+  旧 dist 移 `build/dist-prev-1216`，`build_exe.py --go2rtc dist-go2rtc/go2rtc.exe` 撞
+  `[safe-delete]`（翻译 `.qm`）→ `trim_move.py --out E:/Code/_trimmed-1216`（709 文件）。
+  产物 **135 文件 / 81 MB / zip 46.0 MB（48,267,010 B）**，sha256
+  `307e41e3028c0299953c768da3bc19b824eb8664cd5bf2c86b8b7eb2a2d863a1`；自检五补丁
+  `68fbc9f0:…:d9889f02` + HEVC 可解；窗口冒烟 `米家控制台 v0.2.3`；PE `0.2.3.0`；
+  PYZ 解包核对 `install_request_timeout` / `set_speaker_bar` / `_sync_band` /
+  `forget_probe` / 两个 `consumable_history` 模块与版本常量 `0.2.3` 都在。
+  顺手修 6 个门禁脚本里写死的 prefs 版本 24→25 与 `verify_close_flash` 的
+  `FakeSettings.speaker_bar_changed`（12-15 升 v25 时漏改，全套 77 个重跑全过）。
+  `docs/release-notes/v0.2.3.md` 已写，README 下载链接暂不动（未发 Release）；未跑真播。
 
 - **消耗历史左列加设备名（2026-12-14）**：用户贴图——一间房里四条「电池电量 /
   示例家庭 · 客厅」，问"能分清分别是哪个设备吗"。左列第二行原来只写 `place_text`

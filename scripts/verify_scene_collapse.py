@@ -160,7 +160,7 @@ def main() -> int:
 
     print("\n1) 偏好：默认展开 / 只存收起 / 往返 / 坏数据")
     p = Prefs(tmp / "p.json")
-    check("版本号", PREFS_VERSION, 24)
+    check("版本号", PREFS_VERSION, 25)
     check("默认展开（全部设备）", p.is_scene_bar_collapsed("h", "*"), False)
     check("默认展开（某个房间）", p.is_scene_bar_collapsed("h", "living"), False)
     check("收起一次返回 True", p.set_scene_bar_collapsed("h", "living", True), True)
