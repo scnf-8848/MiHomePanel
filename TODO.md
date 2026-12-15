@@ -170,7 +170,9 @@
   `forget_probe` / 两个 `consumable_history` 模块与版本常量 `0.2.3` 都在。
   顺手修 6 个门禁脚本里写死的 prefs 版本 24→25 与 `verify_close_flash` 的
   `FakeSettings.speaker_bar_changed`（12-15 升 v25 时漏改，全套 77 个重跑全过）。
-  `docs/release-notes/v0.2.3.md` 已写，README 下载链接暂不动（未发 Release）；未跑真播。
+  `docs/release-notes/v0.2.3.md` 已写，提交 `10e02d9`、tag `v0.2.3`、Release 已发
+  （资产用 API `digest` 核对过，zip 与 `SHA256SUMS` 均与本地一致）；README 下载链接已指到
+  v0.2.3；未跑真播。
 
 - **消耗历史左列加设备名（2026-12-14）**：用户贴图——一间房里四条「电池电量 /
   示例家庭 · 客厅」，问"能分清分别是哪个设备吗"。左列第二行原来只写 `place_text`
