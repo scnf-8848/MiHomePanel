@@ -80,6 +80,41 @@ def is_camera(model: str, category: str = "") -> bool:
     return category == "camera" or "camera" in (model or "").lower()
 
 
+#: 规格里的「有视频」服务（2026-12-14 实测）：带猫眼的门锁 ``category`` 全是
+#: ``lock``，但规格带其中之一就能走摄像头同一条取流链路（V6 Max 实测 1984×1984）。
+VIDEO_SERVICES = ("p2p-stream", "video-doorbell", "door-lock-camera")
+
+#: 门锁实时取流被云端拒绝时的提示（实测 4 Pro 非实时档 ``miss_get_vendor`` 立即回
+#: ``code=-106``，根本没到拨流那一步；联网又是事件驱动的，切档也不会立刻有画面）。
+LOCK_STANDBY_MESSAGE = "门锁未联网或不在实时档，等有人经过再点播放"
+#: 设备清单标离线时的提示（摄像头沿用通用文案，门锁给能照着做的话）。
+LOCK_OFFLINE_MESSAGE = "门锁未联网，等有人经过或按门铃后再点播放"
+
+
+def has_video_services(spec: Any) -> bool:
+    """规格里有没有视频服务。``spec`` 是 ``DeviceSpec``（无则返 False）。"""
+    if spec is None:
+        return False
+    try:
+        return any(spec.service(name) is not None for name in VIDEO_SERVICES)
+    except Exception:  # noqa: BLE001 - 规格对象异常不该让详情页崩掉
+        return False
+
+
+def is_video_capable(node: Any, category: str = "", spec: Any = None) -> bool:
+    """这台设备能不能在详情页看画面：摄像头品类，或规格带视频服务的门锁。
+
+    监控页 / 卡片墙的选源仍只认 :func:`is_camera`（门锁不变成摄像头卡片）；
+    这里只给详情页与 ``CameraService._open`` 用（2026-12-16）。
+    """
+    model = str(getattr(node, "model", "") or "")
+    return (
+        is_camera(model, category)
+        or bool(getattr(node, "video_capable", False))
+        or has_video_services(spec)
+    )
+
+
 #: Go 侧「设备没回包」的几种原话。它给的是 Go 的 net 错误（``read udp [::]:65126:
 #: i/o timeout``）或 ``miss: records timeout``，都只有一个意思：设备在这段时间里
 #: 一个字节都没回。这类错误**重试有意义**，别的（没卡、没权限）没有。
@@ -1187,10 +1222,15 @@ class CameraService:
         # 必须在 go2rtc 启动前做：旧构建会把文件里的票读进内存，启动后再删就没用了。
         _purge_playback_tickets()
         model = str(getattr(node, "model", "") or "")
-        if not is_camera(model):
+        is_cam = is_camera(model)
+        video_node = bool(getattr(node, "video_capable", False))
+        if not (is_cam or video_node):
             raise CameraError("这不是摄像头", "not_camera")
         if not bool(getattr(node, "online", True)):
-            raise CameraError("设备离线，无法取流", "offline")
+            raise CameraError(
+                "设备离线，无法取流" if is_cam else LOCK_OFFLINE_MESSAGE,
+                "offline",
+            )
         localip = str(getattr(node, "localip", "") or "")
 
         binary = find_binary()
@@ -1241,7 +1281,16 @@ class CameraService:
                 if bind_port + offset not in avoid:
                     bind_port += offset
                     break
-        session = self._ensure_relay(client, did, bind_port=bind_port)
+        try:
+            session = self._ensure_relay(client, did, bind_port=bind_port)
+        except CameraError as exc:
+            # 门锁非实时档 / 未联网：云端 ``miss_get_vendor`` 0.2 秒就回 code=-106，
+            # 走不到 relay 握手（2026-12-15 4 Pro 实测）。翻成能照着做的一句话，
+            # 别显示"远程取流授权被拒绝（code=-106）"这种看不懂的报错。
+            if (not is_cam) and video_node and "-106" in str(exc):
+                timing.mark("门锁未在实时档（-106）", str(exc))
+                raise CameraError(LOCK_STANDBY_MESSAGE, "lock_standby") from exc
+            raise
         if playback is not None:
             # 回放换来的票带 start/duration，记下这条隧道端口，直播绕开它。
             self._pvr_ports.setdefault(did, set()).add(session.port)
@@ -1829,6 +1878,9 @@ def _shutdown_all() -> None:
 atexit.register(_shutdown_all)
 
 __all__ = [
+    "LOCK_OFFLINE_MESSAGE",
+    "LOCK_STANDBY_MESSAGE",
+    "VIDEO_SERVICES",
     "PTZ_DOWN",
     "PTZ_LEFT",
     "PTZ_OPS",
@@ -1840,7 +1892,9 @@ __all__ = [
     "Go2rtcRuntime",
     "explain_stream_error",
     "find_binary",
+    "has_video_services",
     "is_camera",
+    "is_video_capable",
     "missing_binary_hint",
     "program_dirs",
     "retryable",

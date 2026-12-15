@@ -22,7 +22,7 @@
 > **监控页已落地**（2026-11-19）：三种入口都接了页面，「功能区收尾」只剩图标 / 排布 /
 > 常驻这些视觉待定，不再占 A 段条目。
 
-## B. 待排期：想法已记、暂不做 / 未排期（7 条）
+## B. 待排期：想法已记、暂不做 / 未排期（6 条）
 
 - **卡片内容原子化**（2026-11-25 提出，**2026-11-26 用户定搁置**——现有 9 个样式用着
   没问题，没有非改不可的理由）：命题是"卡片样式只管大小、格子由用户自己排 + 编辑页"。
@@ -66,27 +66,6 @@
   别的厂商可能真的是"设置"）。动手前先用 `scripts/probe_*.py` 把 57 份规格里
   "uint32 + 无枚举 + 名字含 setting/function/param/data/时间戳/经纬度" 的清单导出来，
   按型号或品类核一遍再定；**别在 `_advanced` 里加启发式就完事**。
-
-- **带猫眼的门锁接进摄像头体系（2026-12-14 探针验证，能力已通、功能没做）**：
-  共享家庭那台鹿客 V6 Max（`loock.lock.401`）实测能走完摄像头同一条链路
-  （`miss_get_vendor` → relay → go2rtc `xiaomi://`），拿到 1984×1984 / 15 fps HEVC，
-  首帧 2.77 s；判据是规格里的服务 `p2p-stream` / `video-doorbell` /
-  `door-lock-camera`，不是品类（门锁的 `category` 都是 `lock`）。
-  真要做先改 `core/camera.py` 的 `is_camera()`（现在只认 `category=="camera"`
-  或型号带 camera）和监控页 / 卡片墙的选源；**存储卡回放不适用**（没存储卡）。
-  但 **2026-12-15 实测云端事件录像两台锁都能拿**：`business.smartcamera.api.io.mi.com`
-  的 `eventlist`（换 xiaomiio 票 + RC4 签名）→ `m3u8` → AES-128 解密成 fMP4；
-  4 Pro 88 条、V6 Max 73 条、约 72 小时滚动（`NONE_VIP` 也有，免费事件短视频）。
-  实时取流与云录像互不依赖（4 Pro 实时 `-106` 但录像照有）。
-  4 Pro（`xiaomi.lock.s1`）2026-12-15 在非实时档真探了一次：`mode=3` /
-  `live-video-streaming=false`，`miss_get_vendor` 0.2 s 直接回 `code=-106`
-  （`rpc response code error`），走不到 relay/go2rtc——错误提示要翻成
-  「等门口有人经过 / 按门铃唤醒后再试」；非实时档门锁不连 Wi-Fi，切了档也要等
-  事件唤醒联网才有画面（用户实测）。**不做开播前自动切实时档**（用户否决，写设备且未必有效）；
-  接入只做只读：`online` 且带视频服务才给入口，离线提示等一次事件。
-  → [lock-camera-stream.md](docs/reference/lock-camera-stream.md)；
-  探针 `scripts/out/probe_lock_stream.py` / `probe_lock_frame.py` /
-  `probe_lock_4pro.py` / `probe_lock_cloud.py` / `probe_lock_clip.py`（不入库）
 
 ## C. 技术债 / 维护项（6 条）
 
@@ -157,6 +136,25 @@
 调大或改成"只更新内存、停播时才写盘"。
 
 ## 最近完成（2026-11-15 ~ 12-16）
+
+- **带猫眼的门锁接入详情页（2026-12-16）**：用户要「有摄像头属性的门锁详情页加视频播放组件，
+  不论是否实时档都显示，非实时档播不了就提示；同样有录像回放」。落地范围 = **只接详情页**：
+  判据用规格服务（`p2p-stream` / `video-doorbell` / `door-lock-camera`），`is_camera()` 没动，
+  监控页 / 卡片墙 / 选源不接。`core/camera.py` 新增 `VIDEO_SERVICES` / `has_video_services` /
+  `is_video_capable` + `LOCK_STANDBY_MESSAGE`（`-106` 翻成「门锁未联网或不在实时档，等有人经过
+  再点播放」）/ `LOCK_OFFLINE_MESSAGE`；`DeviceNode.video_capable` 由 `store._text_spec` 填；
+  `_open` 放行 `video_capable` 且**不自动切档**。详情页门锁建画面区块但不建云台盘
+  （`_device_is_camera` 为假），回放分流 `_open_cloud_playback` → 新窗口
+  `ui/cloud_playback_window.py`（左侧天/事件列表 + 右侧 `CameraView` 播下载解密的本地分片）。
+  新增 `core/cloud_events.py`：xiaomiio 换票（新 ssecurity 做 RC4 签名）、`eventlist` 翻页
+  （`limit=20`、`nextTime` 当 `endTime`、去重）、`m3u8` 解析、AES-128-CBC 解密、分片下载
+  （取消 / 进度）；每片解密后是**独立完整 mp4**，按段存 `seg_NN.mp4` 顺序连播，临时目录
+  `<data>/cache/lock_clips/<ns>-<token>/` 换事件/关窗即清，`close_all_cloud_playbacks()` 收尾。
+  `CameraView` 适配本地文件（`_variant` / `_ensure_side_audio` 只认 `rtsp://`、
+  `set_idle_release(None)`）。新增门禁 `scripts/verify_lock_camera.py`（114 项，离线假 HTTP +
+  假播放器）；ruff 与全套 78 个 verify 全过。**未跑真机播放**。
+  调研结论与落地细节：`docs/reference/lock-camera-stream.md` §4（索引已移「已落地」）、
+  `docs/dev/camera.md`「门锁画面：详情页实时 + 云端事件回放」、`docs/dev/ui.md` 同节摘要。
 
 - **打包 v0.2.3（2026-12-16）**：版本号 0.2.2 → 0.2.3（含 12-14/15 的消耗历史、设备名左列、
   快捷语音指令条开关、热键误判占用修复、云端请求超时修复、枚举补齐）。起手核对

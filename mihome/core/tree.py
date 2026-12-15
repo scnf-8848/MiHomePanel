@@ -60,6 +60,10 @@ class DeviceNode:
     # 其余品类暂时用不上。token 不进 repr，免得排障日志把它带出去。
     localip: str = ""
     token: str = field(default="", repr=False)
+    #: 规格里带视频服务（``p2p-stream`` / ``video-doorbell`` / ``door-lock-camera``）：
+    #: 非摄像头品类（带猫眼的门锁）也能在详情页取流。由 store 拿到规格后填，
+    #: 判据见 ``core/camera.py`` 的 ``has_video_services``（2026-12-16）。
+    video_capable: bool = False
 
     @property
     def gang_names(self) -> dict[int, str]:

@@ -1,10 +1,10 @@
 # 带猫眼的门锁能不能当摄像头取流（2026-12-14 实测）
 
-> **状态：待排期**（能力已用探针验证，程序里没有接入）。
-> 一句话结论：**能**。可视门铃类门锁走的就是摄像头那条链路——云端
-> `miss_get_vendor` 照发授权、relay 照握、go2rtc 的 `xiaomi://` 照解，
-> 实测拿到 1984×1984 / 15 fps 的 HEVC 实时画面。**不需要新协议，也不需要
-> 改 go2rtc**；要接进产品，改的是「谁能算摄像头」这条判据和选源入口。
+> **状态：已落地（2026-12-16，仅详情页）**。一句话结论：**能**。可视门铃类门锁走的就是
+> 摄像头那条链路——云端 `miss_get_vendor` 照发授权、relay 照握、go2rtc 的 `xiaomi://` 照解，
+> 实测拿到 1984×1984 / 15 fps 的 HEVC 实时画面。**不需要新协议，也不需要改 go2rtc**；
+> 落地口径 = 规格带视频服务的门锁在**详情页**出画面区块（不建云台），录像回放走
+> **云端事件**（独立窗口，不占观看位）；监控页 / 卡片墙 / `is_camera()` 不接，见 §4。
 
 ## 1. 规格层：怎么认出「这台锁有画面」
 
@@ -128,35 +128,54 @@ miss_get_vendor（云端拿 P2P 授权）
 4. `channel=0&subtype=0` 直接可用；`audio=0` 是探针为了不等音轨自己加的，
    **声音有没有、能不能对讲没测**。
 
-## 4. 要接进产品，得改哪几处（未动手）
+## 4. 接入产品（2026-12-16 已落地，只接详情页）
 
-1. **判据**：`core/camera.py` 的 `is_camera(model)` 现在是
-   `category == "camera" or "camera" in model`——门锁两条都不满足，`CameraService.open()`
-   会直接抛「这不是摄像头」。按规格服务判更稳：`p2p-stream` / `video-doorbell` /
-   `door-lock-camera` 任一存在即可。规格在 `DeviceSpec` 里现成（`spec.service(name)`）。
-2. **谁进选源**：监控页 / 摄像头墙 / 详情页的播放键都按品类筛 `camera`。要接就得让
-   这类锁进同一份"可播设备"集合，且卡片不能因此变成摄像头卡片（门锁还是门锁卡片，
-   只是多一个「看门口」入口）。
-3. **回放分两种，别混**：门锁没有本地存储卡 → go2rtc 的 `records()` / `0x10d` 那套存储卡回放
-   不适用；但**云端事件录像能拿**（§2.2，走 `business.smartcamera` 的 `eventlist` + `m3u8`，
-   AES-128 解密成 fMP4，不用 go2rtc、也不用 P2P）。要接的是这条云录像链，别去碰
-   `record()` / `xiaomipvr://`。
-4. **省电档：不自动切档，这是定论**（2026-12-15 用户否决）。V6 Max 有 `eco`、4 Pro 有
-   `mode` / `live-video-streaming`，但**不写**：① 写属性是改设备；② 4 Pro 上即使写对了
-   档位也未必立刻能看（非实时档不连 Wi-Fi，要事件触发联网，见 §1）；③ 用户明确不要。
-   接入时只做**只读**：设备 `online` 且规格带视频服务才给播放入口，离线就提示
-   「门锁未联网，等一次事件（有人经过 / 按门铃）后再试」，别替用户拨开关。
-5. 并发与稳定性没测：一台锁同时开两路、连播 10 分钟以上、弱网断线重连，都还是空白。
+用户口径（2026-12-16）：**给有摄像头属性的门锁的详情页增加视频播放组件，不论是否为实时档位
+都显示播放组件，非实时档无法播放时给出提示；同样提供录像回放。**
 
-## 5. 明确没做的
+1. **判据**（`core/camera.py`）：`VIDEO_SERVICES = ("p2p-stream", "video-doorbell",
+   "door-lock-camera")`，`has_video_services(spec)` 查 `spec.service(name)`；
+   `is_video_capable(node, category, spec)` 汇总。**`is_camera()` 一行没改**——监控页 /
+   摄像头墙 / 卡片墙的选源还是只认摄像头品类，门锁卡片仍是门锁卡片。
+   `store._text_spec` 拿到规格时把能力位写到 `DeviceNode.video_capable`
+   （`CameraService._open` 只拿得到 node，拿不到规格）。
+2. **`CameraService._open`**：`is_camera(model) or node.video_capable` 放行。
+   离线时门锁给 `LOCK_OFFLINE_MESSAGE`，摄像头沿用原文案；`_ensure_relay` 抛的
+   `-106` 对门锁翻成 `LOCK_STANDBY_MESSAGE`（kind `lock_standby`，文案见 §2.1 的口径），
+   别的错误原样上抛。**不自动切档**（§5 的定论不变）。
+3. **详情页**（`ui/detail.py`）：`_build_camera` 的判据是
+   `is_camera(...) or has_video_services(self.state.spec)`——**不看档位 / 在线状态**，
+   门锁永远出画面区块，点播放才取流（和其它画面一样不自动起流）。门锁**不建云台盘**
+   （`_ptz_host` / `_ptz` 只有摄像头建），`_camera_open_worker` 也只给摄像头探
+   `ptz_supported()`；`_device_is_camera` 记这台是不是摄像头品类。
+4. **录像回放**（`core/cloud_events.py` + `ui/cloud_playback_window.py`）：
+   门锁的「录像回放」按钮走 `DetailDialog._open_cloud_playback()`（`_device_is_camera`
+   为假就分流，不碰 `PlaybackWindow` / `0x10d`）。独立窗口 `CloudPlaybackWindow`：
+   左侧按天分组列事件（新→旧，`list_events` 用 `nextTime` 翻页，`limit=20`），
+   右侧 `CameraView` 播下载解密后的本地 mp4。纯 HTTP，**不占观看位、不动 go2rtc / relay，
+   也不打断详情页正在看的实时画面**。列表失败 / 空列表给提示 + 重试。
+   - 每个分片解密后是**独立完整 mp4**（`ftyp+moov[+moof+mdat]+mfra`，V6 Max 一个分片里
+     有两组 `moof/mdat`），不是连续字节流 → 按段各存 `seg_NN.mp4`，`finished` 自动接
+     下一段。**不能拼成一个 mp4**。
+   - 临时分片落 `<data>/cache/lock_clips/<ns>-<token>/seg_NN.mp4`，换事件 / 关窗即清
+     （含门外画面，不长期留盘）；主窗口收会话时 `close_all_cloud_playbacks()` 一并关。
+   - `CameraView` 对非 `rtsp://` 地址：`_variant` 不加 `?video`、不建旁路音频
+     （本地文件自带音轨）、`set_idle_release(None)` 关闲置自动释放。
+5. 验证：`scripts/verify_lock_camera.py`（114 项，离线假 HTTP + 假播放器，不碰设备）。
+   端到端真机播放本次**没跑**：实测数据仍只有 §2 的探针（V6 Max 实时 + 两台锁的云端事件）。
+
+## 5. 明确没做的 / 边界
 
 - 没有对任何门锁写属性、没有改 `mode` / `eco` / `live-video-streaming`。
-- **定论：不做「开播前自动切实时档」**（2026-12-15 用户否决，理由见 §4 第 4 条）。
-- 没有把锁加进程序的摄像头列表，`ui/` 一行没动。
-- 没测 4 Pro 实时取流：非实时档下 `miss_get_vendor` 直接 `-106`，没得拨（§2.1）。
-- 云录像只验证到"列表 + 首条事件分片逐段解密成 fMP4"；没有接播放器、没测全量下载/并发、
-  没测缩略图（`imgStoreId`）与声音轨。
-- 没测声音 / 双向对讲 / SD 回放。
+- **定论：不做「开播前自动切实时档」**（2026-12-15 用户否决，理由见 §1 / §2.1：
+  写属性是改设备，且非实时档不连 Wi-Fi，切了档也要等事件唤醒联网才有画面）。
+- **监控页 / 摄像头墙 / 卡片墙不接门锁**：不进选源、不做缩略图、不做多路同屏。
+  详情页是唯一入口。
+- 云录像窗口的进度条按**单段 mp4** 走：拖动只在本段内，不跨段；播完一段自动接下段。
+- 没测云录像缩略图（`imgStoreId`）、声音轨、并发下载、连续播放 10 分钟以上；
+  没测声音 / 双向对讲 / SD 回放（门锁没有存储卡）。
+- 4 Pro 的实时取流没测：非实时档只有 `-106`（§2.1）；只有 V6 Max 在共享家庭实测过
+  实时画面，本次落地没有对它做真机回归。
 
 ## 6. 探针与产物（都不入库）
 

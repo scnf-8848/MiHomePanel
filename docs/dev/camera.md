@@ -1335,6 +1335,49 @@ producer，`QMediaPlayer` 手上还压着约 1.5 秒旧帧，画面要 1.5 秒�
 `records()` 的 HTTP 超时从 45 秒降到 **22 秒**（Go 侧 20 秒就放弃，这里只兜
 "请求排不上队"）；读索引重试 3 次 → **2 次**（三次意味着设备不理人时干等 70 秒）。
 
+### 门锁画面：详情页实时 + 云端事件回放（2026-12-16）
+
+带猫眼的门锁（品类仍是 `lock`，规格带 `p2p-stream` / `video-doorbell` / `door-lock-camera`）
+在**详情页**有画面区块，录像回放走云端事件。调研数据与实测见
+[lock-camera-stream.md](../reference/lock-camera-stream.md) §2 / §4；这节只写代码契约。
+
+- **判据只在 `core/camera.py` 一处**：`has_video_services(spec)` 查三个服务名，
+  `is_video_capable(node, category, spec)` 汇总；**`is_camera()` 没动**——监控页 / 摄像头墙 /
+  卡片墙 / 缩略图都还只认摄像头品类，门锁不进选源、不进多路同屏。
+  `store._text_spec` 拿到规格时把能力位写到 `DeviceNode.video_capable`，
+  `CameraService._open` 只拿得到 node，用这个位放行（不再回头要规格）。
+- **`_open` 的两种门锁文案**：离线给 `LOCK_OFFLINE_MESSAGE`（摄像头沿用「设备离线」）；
+  `_ensure_relay` 抛 `-106` 时翻成 `LOCK_STANDBY_MESSAGE`（kind `lock_standby`），
+  别的错误原样。**不自动切档、不写 `mode` / `eco` / `live-video-streaming`**（定论，
+  详见调研文档 §5）；非实时档门锁不连 Wi-Fi，切档也要等事件唤醒，所以只做只读接入。
+- **详情页不论档位都建画面区块**（`_build_camera` 判 `is_camera or has_video_services`，
+  不看 `mode` / `online`）。门锁**不建云台盘**：`_ptz_host` / `_ptz` 只在 `is_cam` 时建，
+  `_camera_open_worker` 也只给摄像头探 `ptz_supported()`，`_ptz` 相关的调用都先判空。
+  `_device_is_camera` 记这台是不是摄像头品类，决定回放走哪条路。
+- **录像回放分流**：`_open_playback` 在 `_device_is_camera` 为假时转
+  `_open_cloud_playback()`，建 `CloudPlaybackWindow`（`parent=self`，同一个详情页只开一个，
+  重复点击只提到前面；关窗清引用，详情页关闭时 `_stop_camera` 一并关掉）。
+  门锁**没有存储卡**，别接 `PlaybackWindow` / `records()` / `0x10d`。
+- **`CloudPlaybackWindow`**（`ui/cloud_playback_window.py`）：左侧天 → 事件两级 `QTreeWidget`
+  （点击事件行按索引播、点击天节点手动展收 + 箭头切换，和存储卡回放窗一致），右侧一个
+  `CameraView`。数据走 `core/cloud_events.py` 的 `CloudEvents`（`list_events` / `fetch_clip`）：
+  列表按 `nextTime` 翻页、去重、新→旧；下载在后台线程，`_listed` / `_clipped` /
+  `_clip_progress` 三个信号带 token 回主线程，过期结果丢弃。窗口焦点/关闭后不闻不问即可，
+  线程全是 daemon。主窗口收会话时 `close_all_cloud_playbacks()` 一起关。
+- **云录像分片不能拼**：每片解密后是独立完整 mp4（`moov` + 可选多组 `moof/mdat`），
+  段间不连续；按段存 `seg_NN.mp4` 顺序播，`CameraView.finished` 接下一段。
+  临时目录 `<data>/cache/lock_clips/<ns>-<token>/`，**换事件 / 关窗即 `shutil.rmtree`**
+  （含门外画面，不长期留盘）；下载线程写临时目录、主线程只在 token 对上时换 `_clip_files`。
+- **`CameraView` 的本地文件适配**：`_variant` 只对 `rtsp://` 加 `?video`；
+  `_ensure_side_audio` 只对 `rtsp://` 建旁路（本地文件自带音轨）；
+  `set_idle_release(None)` 把 `_idle_ms` 置 0（不自动释放），`_set_state` 与 `handoff`
+  两处都加了 `_idle_ms > 0` 判断。云回放窗用 `set_auto_reconnect(0)` + `set_idle_release(None)`。
+- **纯 HTTP，不占观看位**：云事件录像不经过 go2rtc / relay，打开窗口不 `release` 详情页画面、
+  也不影响正在播的实时流；`_open_cloud_playback` 里没有 `_stop_camera`。
+- 验证：`scripts/verify_lock_camera.py`（114 项：判据、`_open` 文案、解析 / m3u8 / 解密、
+  假 HTTP 翻页与下载取消、`CameraView` 本地文件、详情页建块与分流、窗口列表 / 连播 / 清理）。
+  **未真机回归**：端到端播放本次没跑，云端事件真实下载仅在此之前用探针验证到解密成 fMP4。
+
 ### 云台：规格里没有 ptz 服务，只能走 MISS 的 `0x112`
 
 这台 `chuangmi.camera.069a01`（小米智能摄像机3 云台版）在米家 App 里能转，但

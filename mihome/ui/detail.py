@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import timing
-from ..core.camera import CameraError, is_camera
+from ..core.camera import CameraError, has_video_services, is_camera
 from ..core.camera import shared as camera_service
 from ..core.catalog import format_value
 from ..core.enum_text import prop_short
@@ -501,6 +501,10 @@ class DetailDialog(QDialog):
         self._cam_popout: CameraPopoutWindow | None = None
         #: 当前打开的录像回放窗口（同一台设备同时只允许一个）
         self._playback_win: PlaybackWindow | None = None
+        #: 门锁的云端事件回放窗口（与存储卡回放分开：链路不同、不占观看位）
+        self._cloud_win: Any = None
+        #: 这台设备是不是摄像头品类（False 且带视频服务 = 门锁，云台 / 云录像走另一套）
+        self._device_is_camera = True
         self._cam_live = False
         #: 卡片墙已经把一条正在播的会话交给了本页：不再重新 open
         self._cam_adopted = False
@@ -556,8 +560,14 @@ class DetailDialog(QDialog):
         没有 go2rtc 时不假装能播，点了播放直接把"缺什么"写在画面上
         （``CameraError`` 的文案）。
         """
-        if not is_camera(self.state.node.model, self.state.card.category):
+        is_cam = is_camera(self.state.node.model, self.state.card.category)
+        # 带猫眼的门锁（规格带 p2p-stream / video-doorbell / door-lock-camera）
+        # 也给实时画面区块：**不论门锁此刻在不在实时档**都显示，点播放才知道
+        # 能不能取到（非实时档云端 miss_get_vendor 会立刻回 -106，文案在
+        # core/camera.py 里翻成"等有人经过再点播放"）。
+        if not (is_cam or has_video_services(self.state.spec)):
             return
+        self._device_is_camera = is_cam
         lay = self._group("实时画面")
         self._camera = CameraView(self._p, self._accent)
         # 点播放 / 重试都只发这一个信号：用户点这一下就是想看到画面
@@ -599,15 +609,19 @@ class DetailDialog(QDialog):
         # 用一个带 10px 上边距的容器包住圆盘：布局 spacing 4 + 容器上边距 10 = 14。
         # 不能直接把 addSpacing 塞进 lay——官方构建里圆盘不建，那段空白会留在
         # 卡片底部；容器整体显隐，间隔就跟着一起消失。
-        self._ptz_host = QWidget()
-        host = QVBoxLayout(self._ptz_host)
-        host.setContentsMargins(0, 10, 0, 0)
-        host.setSpacing(0)
-        self._ptz = PtzPad(self.state.did, self._p, self._accent)
-        self._ptz.hide()
-        host.addWidget(self._ptz, 0, Qt.AlignHCenter)
-        self._ptz_host.hide()
-        lay.addWidget(self._ptz_host, 0, Qt.AlignHCenter)
+        #
+        # 门锁不建云台盘：它的规格里没有云台服务，而且详情页画面块对所有带视频
+        # 服务的设备都显示（2026-12-16），不能给门锁摆一个转不动的圆。
+        if is_cam:
+            self._ptz_host = QWidget()
+            host = QVBoxLayout(self._ptz_host)
+            host.setContentsMargins(0, 10, 0, 0)
+            host.setSpacing(0)
+            self._ptz = PtzPad(self.state.did, self._p, self._accent)
+            self._ptz.hide()
+            host.addWidget(self._ptz, 0, Qt.AlignHCenter)
+            self._ptz_host.hide()
+            lay.addWidget(self._ptz_host, 0, Qt.AlignHCenter)
         # 详情页**不自动起流**（2026-12-02 用户要求取消）：只走远程中继时，
         # 打开页面就拨号等于每次进页面都白等 6–10 秒，还会占住一个观看位。
         # 现在画面停在"点击播放"，用户点了才取流。
@@ -626,6 +640,10 @@ class DetailDialog(QDialog):
         )
 
     def _open_playback(self) -> None:
+        # 门锁没有存储卡，录像走云端事件（保留约 3 天、独立 HTTP 链路、不占观看位）
+        if not self._device_is_camera:
+            self._open_cloud_playback()
+            return
         # 同一台设备只能有一处画面：回放窗口已经开着就把它提到前面，别再开第二个
         # （两个窗口读索引 / 起流会互相把对方的流删掉）。
         if self._playback_win is not None:
@@ -729,6 +747,39 @@ class DetailDialog(QDialog):
         # 还没轮到。清掉地址，下次播放一定重新 open()，由它确保源是直播。
         self._cam_url = ""
 
+    def _open_cloud_playback(self) -> None:
+        """门锁的录像回放：云端事件列表 + 下载解密（独立窗口，不占观看位）。
+
+        和存储卡回放不同，这条路是纯 HTTP，**不需要**停掉详情页实时画面；
+        窗口自己收尾（关窗清临时分片）。同一个详情页同时只开一个。
+        """
+        win = self._cloud_win
+        if win is not None:
+            try:
+                if win.isVisible():
+                    win.raise_()
+                    win.activateWindow()
+                    return
+            except RuntimeError:
+                self._cloud_win = None
+        from .cloud_playback_window import CloudPlaybackWindow
+
+        win = CloudPlaybackWindow(
+            self.store.client,
+            self.state.node,
+            self._p,
+            accent=self._accent,
+            parent=self,
+        )
+        win.closed.connect(self._on_cloud_closed)
+        self._cloud_win = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _on_cloud_closed(self) -> None:
+        self._cloud_win = None
+
     def _lane_text(self) -> str:
         """【取流计时】日志里的通道名。2026-12-02 起只有远程中继一条路。"""
         return "远程中继"
@@ -824,7 +875,9 @@ class DetailDialog(QDialog):
         else:
             timing.mark("后台取流完成", url)
             # 顺手问一次这个构建支不支持云台（本机 HTTP，几毫秒；官方构建 404）
-            self._cam_ptz_ok = camera_service().ptz_supported()
+            # 门锁没有云台，别把圆盘探出来（`_sync_ptz` 见 `_ptz is None` 会直接返回）
+            if self._device_is_camera:
+                self._cam_ptz_ok = camera_service().ptz_supported()
             self._cam_results.put((did, url, ""))
 
     def _collect_camera(self) -> None:
@@ -1025,6 +1078,14 @@ class DetailDialog(QDialog):
         self._cam_popout.present()
 
     def _stop_camera(self) -> None:
+        # 门锁云回放窗口随详情页一起收掉（它是 parent=self 的子窗口，不主动关
+        # 会留着出声/占着临时分片；关窗会把缓存目录删掉）
+        if self._cloud_win is not None:
+            try:
+                self._cloud_win.close()
+            except RuntimeError:
+                pass
+            self._cloud_win = None
         if self._ptz is not None:
             # 页面要关了（或画面停了）：立刻停止连转，别让定时器继续发指令
             self._ptz.stop()

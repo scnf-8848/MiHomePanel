@@ -375,6 +375,11 @@ class Store:
         ``prev.spec is not spec`` 才不会每次都为真（否则一次拓扑刷新会把所有卡片重建）。
         """
         spec = specs.get(node.spec_type) if node.spec_type else None
+        # 规格带视频服务的门锁也能在详情页看画面（判据见 core/camera.py）；
+        # CameraService._open 只拿得到 node，能力位在拿到规格时填到节点上。
+        from .camera import has_video_services
+
+        node.video_capable = has_video_services(spec)
         if spec is None:
             return None
         key = (node.spec_type or "", node.model or "")

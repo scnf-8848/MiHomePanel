@@ -604,7 +604,8 @@ class CameraView(QWidget):
             return
         self._state = state
         if state == CameraView.PAUSED:
-            self._idle.start(self._idle_ms)
+            if self._idle_ms > 0:
+                self._idle.start(self._idle_ms)
         else:
             self._idle.stop()
         self._refresh_buttons()
@@ -836,7 +837,7 @@ class CameraView(QWidget):
         self._state = handoff.state
         if handoff.state == CameraView.LOADING:
             self._clock.start()
-        elif handoff.state == CameraView.PAUSED:
+        elif handoff.state == CameraView.PAUSED and self._idle_ms > 0:
             self._idle.start(self._idle_ms)
         self._refresh_buttons()
         self.update()
@@ -949,7 +950,9 @@ class CameraView(QWidget):
         ``rtsp://127.0.0.1:8554/cam_x?video`` 只订阅视频轨，``?audio`` 只订阅
         音频轨。地址本身已经带 query 时用 ``&`` 接（目前不会，但别假定）。
         """
-        if not url:
+        if not url or not url.lower().startswith("rtsp://"):
+            # 本地文件（门锁云录像解密后的 mp4 分片）没有 go2rtc 的分轨参数：
+            # 附上 ``?video`` 会变成文件名的一部分，打不开。
             return url
         sep = "&" if "?" in url else "?"
         return f"{url}{sep}{track}"
@@ -957,6 +960,9 @@ class CameraView(QWidget):
     def _ensure_side_audio(self) -> None:
         """按需起旁路音频播放器（已经在了就什么都不做）。"""
         if self._side_player is not None or not self._url or not self._audio_ok:
+            return
+        if not self._url.lower().startswith("rtsp://"):
+            # 本地文件自带音轨，由主播放器直接出声，不需要旁路
             return
         if self._state not in (CameraView.PLAYING, CameraView.PAUSED):
             return
@@ -1020,6 +1026,18 @@ class CameraView(QWidget):
         self._max_retries = max(0, int(count))
         if self._retries > self._max_retries:
             self._retries = self._max_retries
+
+    def set_idle_release(self, seconds: float | None) -> None:
+        """暂停多久自动释放连接；``None`` = 不自动释放。
+
+        默认走 ``IDLE_RELEASE_SECONDS``（直播暂停占着观看位，该放）。门锁云录像
+        窗口播的是本地文件，暂停着不动也能随时续播，不适用"占设备观看位"那套。
+        """
+        if seconds is None:
+            self._idle_ms = 0
+            self._idle.stop()
+        else:
+            self._idle_ms = max(1, int(float(seconds) * 1000))
 
     def play(self, url: str) -> None:
         """建立 RTSP 会话并连续播放。只应在用户点过播放（或重试）之后调用。"""

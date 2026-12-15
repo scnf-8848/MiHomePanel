@@ -674,6 +674,15 @@ FanBody._make    ─┘                    │                    │
 `ControlRow.set_value(None)` 本身是安全的（直接 return），所以某属性还没读到时
 不会因为首次同步而画出一个假值；「更多功能」那组未读的行仍走 `set_unknown()`。
 
+### 带猫眼门锁的详情页（2026-12-16）
+
+门锁（品类 `lock`、规格带 `p2p-stream` / `video-doorbell` / `door-lock-camera`）的详情页
+**不论档位**都出「实时画面」区块，但**不建云台盘**（`_ptz_host` / `_ptz` 只为摄像头建，
+`_stop_camera` 等调用先判空）；「录像回放」按钮走 `_open_cloud_playback()`，开
+`CloudPlaybackWindow`（左侧天/事件列表 + 右侧 `CameraView` 播本地分片），不碰存储卡回放窗。
+细节（分片连播、临时目录清理、`CameraView` 本地文件适配）见 `docs/dev/camera.md`
+「门锁画面：详情页实时 + 云端事件回放」。
+
 ## 主题体系：24 个背景预设 × 明暗两维（2026-11-15 起）
 
 外观由两个**正交**的维度决定，持久化也只存这两个值（`MainWindow._load_settings` /
