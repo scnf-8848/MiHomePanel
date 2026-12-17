@@ -85,10 +85,11 @@ def is_camera(model: str, category: str = "") -> bool:
 VIDEO_SERVICES = ("p2p-stream", "video-doorbell", "door-lock-camera")
 
 #: 门锁实时取流被云端拒绝时的提示（实测 4 Pro 非实时档 ``miss_get_vendor`` 立即回
-#: ``code=-106``，根本没到拨流那一步；联网又是事件驱动的，切档也不会立刻有画面）。
-LOCK_STANDBY_MESSAGE = "门锁未联网或不在实时档，等有人经过再点播放"
-#: 设备清单标离线时的提示（摄像头沿用通用文案，门锁给能照着做的话）。
-LOCK_OFFLINE_MESSAGE = "门锁未联网，等有人经过或按门铃后再点播放"
+#: ``code=-106``，根本没到拨流那一步）。只告诉用户当前拿不到画面，不猜触发方式
+#: （不同门锁唤醒 / 出流的条件不一样，不能保证"有人经过"就一定行）。
+LOCK_STANDBY_MESSAGE = "门锁当前获取不到画面"
+#: 设备清单标离线时的提示（摄像头沿用通用文案，门锁只说明拿不到画面）。
+LOCK_OFFLINE_MESSAGE = "门锁未联网，当前获取不到画面"
 
 
 def has_video_services(spec: Any) -> bool:

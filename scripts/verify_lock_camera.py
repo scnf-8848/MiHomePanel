@@ -4,7 +4,7 @@
 离线门禁：不碰真设备、不联网、不读真实数据目录。
 覆盖：
   1. 判据 ``has_video_services`` / ``is_camera`` 不变（监控页仍不把锁当摄像头）；
-  2. ``CameraService._open``：门锁放行；-106 翻成「等有人经过再点播放」；
+  2. ``CameraService._open``：门锁放行；-106 翻成「门锁当前获取不到画面」；
      离线文案；摄像头 / 非视频设备原样；
   3. ``core/cloud_events.py``：事件解析、标签、m3u8 解析、AES 解密、翻页去重、
      分片下载、凭据缺失；
@@ -172,7 +172,7 @@ def test_camera_open_errors() -> None:
             check("门锁 -106 不甩 code 给用户", "-106" in str(exc), False)
             check("门锁 -106 保留原始 cause", isinstance(exc.__cause__, CameraError), True)
 
-        # 门锁离线：给"等有人经过 / 按门铃"而不是通用离线
+        # 门锁离线：给门锁自己的文案，而不是通用「设备离线，无法取流」
         try:
             svc.open(client, _node("1000000002", "xiaomi.lock.s1", video=True, online=False))
             check("门锁离线应抛错", False, True)

@@ -141,8 +141,8 @@
   不论是否实时档都显示，非实时档播不了就提示；同样有录像回放」。落地范围 = **只接详情页**：
   判据用规格服务（`p2p-stream` / `video-doorbell` / `door-lock-camera`），`is_camera()` 没动，
   监控页 / 卡片墙 / 选源不接。`core/camera.py` 新增 `VIDEO_SERVICES` / `has_video_services` /
-  `is_video_capable` + `LOCK_STANDBY_MESSAGE`（`-106` 翻成「门锁未联网或不在实时档，等有人经过
-  再点播放」）/ `LOCK_OFFLINE_MESSAGE`；`DeviceNode.video_capable` 由 `store._text_spec` 填；
+  `is_video_capable` + `LOCK_STANDBY_MESSAGE`（`-106` 翻成「门锁当前获取不到画面」）
+  / `LOCK_OFFLINE_MESSAGE`（「门锁未联网，当前获取不到画面」）；`DeviceNode.video_capable` 由 `store._text_spec` 填；
   `_open` 放行 `video_capable` 且**不自动切档**。详情页门锁建画面区块但不建云台盘
   （`_device_is_camera` 为假），回放分流 `_open_cloud_playback` → 新窗口
   `ui/cloud_playback_window.py`（左侧天/事件列表 + 右侧 `CameraView` 播本地文件）。

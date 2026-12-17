@@ -564,7 +564,7 @@ class DetailDialog(QDialog):
         # 带猫眼的门锁（规格带 p2p-stream / video-doorbell / door-lock-camera）
         # 也给实时画面区块：**不论门锁此刻在不在实时档**都显示，点播放才知道
         # 能不能取到（非实时档云端 miss_get_vendor 会立刻回 -106，文案在
-        # core/camera.py 里翻成"等有人经过再点播放"）。
+        # core/camera.py 里翻成「门锁当前获取不到画面」）。
         if not (is_cam or has_video_services(self.state.spec)):
             return
         self._device_is_camera = is_cam
