@@ -258,7 +258,7 @@ README「下载与安装」里的 `releases/tag/v<版本>` 与 `MiHomePanel-v<�
 > 实测产物 135 文件 / 81 MB / zip 45.6 MB（v0.1.5）、135 / 81 / 45.7 MB（v0.1.6）、
 > 135 / 80 / 45.5 MB（v0.1.7）、135 / 80 / 45.8 MB（v0.1.8）、135 / 81 / 45.8 MB（v0.1.9）、
 > 135 / 80 / 45.8 MB（v0.2.0）、135 / 80 / 46.0 MB（v0.2.1）、135 / 80.3 / 46.0 MB（v0.2.2）、
-> 135 / 81 / 46.0 MB（v0.2.3），
+> 135 / 81 / 46.0 MB（v0.2.3）、135 / 81 / 46.0 MB（v0.2.4），
 > 和文档里的 132 / 80 / 45 基本一致——说明手工裁剪的清单抄对了。
 
 > **`dist/` 会被整个删掉**：`build_exe.py` 开工先 `rmtree(dist)`，上一版的 zip、
@@ -335,3 +335,20 @@ gh release create v0.1.2 dist\MiHomePanel-v0.1.2.zip dist\SHA256SUMS `
 README 下载链接指到新 tag；`TODO.md` 补一条完成记录（体积 / 哈希 / 实测首帧）；
 这轮动过的调研结论回填 `docs/reference/README.md`。
 
+
+## v0.2.4 发版（2026-12-17）：门锁画面 / 中控屏多键 / 读数卡点击进正式版
+
+- 旧 `dist/`（18:47 那次 v0.2.3 内容的包）挪 `build/dist-prev-1217d`；`slim()` 这次
+  没撞 `[safe-delete]`，`build_exe.py --go2rtc dist-go2rtc/go2rtc.exe` 一次跑通。
+- 数据：**135 文件 / 81 MB / zip 48,205,890 B（46.0 MB）**，sha256 `c5f4bd7d…`；
+  自检五补丁 `68fbc9f0:…:d9889f02` + HEVC；窗口冒烟 `米家控制台 v0.2.4`；
+  PE `0.2.4.0`；PYZ 解包核对版本常量 `0.2.4` 与 7 个模块。
+- 提交 `84cb7ec`、轻量 tag `v0.2.4`（`git_push.py --cmd push --tags` 后 main 走沙箱
+  inject 线路推上）、`gh release create v0.2.4 … --notes-file docs/release-notes/v0.2.4.md`
+  一次成功；zip 与 `SHA256SUMS` 用 API `digest` 核对一致。
+- 两个小坑：
+  - `ZlibArchiveReader` 读 PYZ 走 mmap，**先 `os.unlink` 临时文件再 `extract()` 会直接
+    报错退出**（v0.2.3 那次没 extract 所以没踩到）；先读再删。
+  - 全套 verify 时别统一加 `QT_QPA_PLATFORM=offscreen`：`verify_monitor_page` 的几何
+    断言、`verify_scene_shortcut` / `verify_single_instance` 的窗口广播会误报失败，
+    去掉 env 重跑即全过（78/78）。

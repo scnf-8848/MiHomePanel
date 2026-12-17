@@ -137,6 +137,19 @@
 
 ## 最近完成（2026-11-15 ~ 12-17）
 
+- **发版 v0.2.4（2026-12-17）**：版本号 0.2.3 → 0.2.4（含门锁详情页实时画面 + 云端事件
+  录像回放与 fMP4 分片合并、门锁独立窗口去云台盘、门锁取流提示文案、中控屏多键开关布局、
+  存在传感器读数卡点击修复）。门禁：ruff 通过、全套 78 个 verify 通过（其中 3 个窗口几何 /
+  广播脚本带 `QT_QPA_PLATFORM=offscreen` 跑会误报，去掉后全过）、audit 0 FAIL。旧 dist
+  挪 `build/dist-prev-1217d`，`build_exe.py --go2rtc dist-go2rtc/go2rtc.exe` 一次跑通。
+  产物 **135 文件 / 81 MB / zip 46.0 MB（48,205,890 B）**，sha256
+  `c5f4bd7d20a32a20980637e54819420383ad653252ad5b3a943490efaf327478`；自检五补丁
+  `68fbc9f0:…:d9889f02` + HEVC；窗口冒烟 `米家控制台 v0.2.4`；PE `0.2.4.0`；PYZ 版本常量
+  `0.2.4` 与 `catalog` / `card_controls` / `fmp4_merge` 等 7 个模块都在。`docs/release-notes/v0.2.4.md`
+  已写，提交 `84cb7ec`、tag `v0.2.4`、Release 已发（资产用 API `digest` 核对过，zip 与
+  `SHA256SUMS` 均与本地一致）；README 下载链接指到 v0.2.4 并补门锁 / 中控屏功能说明；
+  未跑真播。
+
 - **存在传感器卡片点读数区没反应（2026-12-17）**：用户报 ES5 卡片单击「有时进详情
   有时没反应」。根因是默认 `presence_state` 样式里 `CardReadout`（只读大字，占满
   138×78 内容带）继承了 `CardControl` 吞左键的规矩，点读数区域被吞掉，只有标题带 /
