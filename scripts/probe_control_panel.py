@@ -15,8 +15,8 @@ Left / Middle / Right Switch Service），每路各有 ``on`` 与 ``mode``
 
 用法（项目根目录，房间名用占位示例）：
 
-    .venv/Scripts/python.exe -X utf8 scripts/probe_control_panel.py --room 示例家庭-示例-次卧
-    .venv/Scripts/python.exe -X utf8 scripts/probe_control_panel.py --room 共享家庭-示例-次卧 --read
+    .venv/Scripts/python.exe -X utf8 scripts/probe_control_panel.py --room 示例家庭-示例-客厅
+    .venv/Scripts/python.exe -X utf8 scripts/probe_control_panel.py --room 共享家庭-示例-客厅 --read
 """
 
 from __future__ import annotations
