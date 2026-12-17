@@ -137,6 +137,12 @@
 
 ## 最近完成（2026-11-15 ~ 12-17）
 
+- **存在传感器卡片点读数区没反应（2026-12-17）**：用户报 ES5 卡片单击「有时进详情
+  有时没反应」。根因是默认 `presence_state` 样式里 `CardReadout`（只读大字，占满
+  138×78 内容带）继承了 `CardControl` 吞左键的规矩，点读数区域被吞掉，只有标题带 /
+  边距能开详情。修法：`CardReadout.__init__` 置 `WA_TransparentForMouseEvents`，点击
+  穿透到卡片（`childAt` 跳过它 → `_control_at` 为 `None` → 正常 `clicked` 开详情，右键
+  菜单也落到卡片）。`verify_card_click.py` 新增第 5 节（读数中心 / 靠边点击均开详情）。
 - **中控屏接入多键开关布局（2026-12-17）**：家里那台 `xiaomi.controller.oh4w`
   规格里有三路 `switch` 服务（siid 14/15/16，各有 `on` + `mode` 0 有线 / 1 无线），
   但品类是 `control-panel`，原来走 `GENERIC` 只绑出 14.1 一个开关、`card.gangs` 为空。

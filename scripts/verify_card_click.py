@@ -130,6 +130,76 @@ class StubIcons:
         return None
 
 
+PRESENCE_RAW = {
+    "type": "urn:miot-spec-v2:device:occupancy-sensor:0000A0BF:linp-es5b:1",
+    "description": "人体存在传感器",
+    "services": [
+        {
+            "iid": 1,
+            "type": "urn:miot-spec-v2:service:device-information:00007801:linp-es5b:1",
+            "description": "Device Information",
+            "properties": [
+                {"iid": 1,
+                 "type": "urn:miot-spec-v2:property:manufacturer:00000001:linp-es5b:1",
+                 "description": "Device Manufacturer", "format": "string",
+                 "access": ["read"]},
+            ],
+        },
+        {
+            "iid": 2,
+            "type": "urn:miot-spec-v2:service:occupancy-sensor:000078C0:linp-es5b:1",
+            "description": "Occupancy Sensor",
+            "properties": [
+                {"iid": 1005,
+                 "type": "urn:miot-spec-v2:property:illumination:00000027:linp-es5b:1",
+                 "description": "Illumination", "format": "float",
+                 "access": ["notify", "read"], "value-range": [0, 1000, 1]},
+                {"iid": 1078,
+                 "type": "urn:miot-spec-v2:property:occupancy-status:00000166:linp-es5b:1",
+                 "description": "Occupancy Status", "format": "uint8",
+                 "access": ["notify", "read"],
+                 "value-list": [
+                     {"value": 1, "description": "Has One"},
+                     {"value": 0, "description": "No One"},
+                 ]},
+            ],
+        },
+        {
+            "iid": 7,
+            "type": "urn:miot-spec-v2:service:single-use-battery:0000780D:linp-es5b:1",
+            "description": "Single Use Battery",
+            "properties": [
+                {"iid": 1003,
+                 "type": "urn:miot-spec-v2:property:battery-level:0000000C:linp-es5b:1",
+                 "description": "Battery Level", "format": "uint8",
+                 "access": ["notify", "read"], "value-range": [0, 100, 1]},
+            ],
+        },
+    ],
+}
+
+
+def make_presence_card() -> DeviceCard:
+    """存在传感器的默认「状态」卡：body 是一整块只读读数（CardReadout）。"""
+    spec = parse_raw(PRESENCE_RAW)
+    card = build_card(spec, did="s1", model="linp.sensor_occupy.es5b")
+    node = DeviceNode(
+        did="s1", name="存在传感器", model="linp.sensor_occupy.es5b",
+        spec_type=PRESENCE_RAW["type"], home="示例家", room="示例-客厅",
+    )
+    state = DeviceState(
+        node=node, spec=spec, card=card,
+        values={(2, 1078): 1, (2, 1005): 10.0, (7, 1003): 80},
+    )
+    w = DeviceCard(state, StubIcons(), theme.DARK, ct.default_style(card))
+    w.resize(166, 168)
+    w.show()
+    QApplication.processEvents()
+    w.refresh(state)
+    QApplication.processEvents()
+    return w
+
+
 def make_card(values: dict) -> DeviceCard:
     spec = parse_raw(FAN_RAW)
     card = build_card(spec, did="f1", model="dmaker.fan.p5c")
@@ -293,6 +363,38 @@ def test_control_at(card: DeviceCard) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 5. 只读读数（存在传感器「状态」卡）不吞点击：点大字也要开详情
+# ---------------------------------------------------------------------------
+
+
+def test_readout_click_through() -> None:
+    print("\n5) 只读读数整块穿透：点「有人 / 无人」大字 = 点卡片")
+    card = make_presence_card()
+    card.opened = 0  # type: ignore[attr-defined]
+    card.clicked.connect(lambda _did: setattr(card, "opened", card.opened + 1))
+    check("默认样式是 presence_state", card._style.id, ct.PRESENCE_STATE)  # noqa: SLF001
+    body = card._body  # noqa: SLF001
+    readout = body.controls.get("occupancy")
+    if readout is None:
+        FAILS.append("存在传感器卡没建出 occupancy 读数")
+        return
+    check_true("读数是 CardReadout", type(readout).__name__ == "CardReadout")
+    check_true("读数控件对鼠标透明（WA_TransparentForMouseEvents）",
+               readout.testAttribute(Qt.WA_TransparentForMouseEvents))
+
+    center = readout.mapTo(card, readout.rect().center())
+    check("读数中心 _control_at 为 None（第二道闸不拦）",
+          card._control_at(center), None)
+    click(card, None, center)
+    check("点读数中心 = 开详情", getattr(card, "opened", 0), 1)
+
+    card.opened = 0  # type: ignore[attr-defined]
+    # 读数左上角（靠 body 内边距）也要能点开，避免只剩中心是可点区
+    click(card, None, readout.mapTo(card, QPoint(6, 6)))
+    check("点读数靠边也一样开详情", getattr(card, "opened", 0), 1)
+
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> int:
@@ -306,6 +408,7 @@ def main() -> int:
     test_fallback_gate(card)
     test_bug_is_real(card)
     test_control_at(card)
+    test_readout_click_through()
 
     print()
     if FAILS:

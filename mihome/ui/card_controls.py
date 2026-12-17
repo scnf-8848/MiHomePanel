@@ -1271,6 +1271,11 @@ class CardReadout(CardControl):
         self._text = "—"
         self.setFixedHeight(self.HEIGHT)
         self.setCursor(Qt.ArrowCursor)  # 不可点，别给手型
+        # 只读读数**不是可操作控件**，而且它占满了整块内容带（138×78）。若按
+        # CardControl 的规矩吞掉左键，点中间的大字（「有人 / 无人」）就没反应，
+        # 只有标题带和边距能开详情页——2026-12-17 用户报 ES5 传感器卡片时好时坏。
+        # 让鼠标事件穿透：点读数区域 = 点卡片 → 打开详情页，右键菜单也落到卡片上。
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
     def set_value(self, value: object, animate: bool = False) -> None:
         if value is None:
