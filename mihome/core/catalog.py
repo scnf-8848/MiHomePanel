@@ -571,6 +571,21 @@ PROFILES: dict[str, CategoryProfile] = {
 }
 
 
+# 中控屏（如 xiaomi.controller.oh4w）：品类是 ``control-panel`` 不是 ``switch``，
+# 但规格里带多路 ``switch`` 服务（实测左/中/右键各一路，siid 14/15/16，各有 on + mode）。
+# 只有真的带 ``switch`` 服务时才走这个档案（见 :func:`profile_for`），别的
+# control-panel 仍回 ``GENERIC``——不然卡片会被清成一张没有控件的空壳。
+CONTROL_PANEL = CategoryProfile(
+    category="control-panel",
+    label="中控屏",
+    layout="switch",
+    icon="switch",
+    accent="#4A82F7",
+    controls=(_c("power", "开关", "switch"),),
+    metrics=(),
+)
+
+
 # 空调的红外遥控版本（米家万能遥控/空调伴侣）没有 on 属性，只有 ir-mode / ir-temperature
 IR_CLIMATE = CategoryProfile(
     category="air-conditioner",
@@ -647,10 +662,25 @@ GENERIC = CategoryProfile(
 )
 
 
+def _has_switch_service(spec: DeviceSpec) -> bool:
+    """规格里有没有一路可写的 ``switch`` 服务（``on`` 属性）。
+
+    和中控屏判定、``_gangs`` 用同一个条件：只看服务名 ``switch`` 且同服务里有
+    可写的 ``on``——只有 ``switch-sensor``（按键手势）或只读属性的不算。
+    """
+    return any(
+        svc.name == "switch"
+        and any(p.name == "on" and p.writeable for p in svc.properties)
+        for svc in spec.services
+    )
+
+
 def profile_for(category: str, spec: DeviceSpec | None = None) -> CategoryProfile:
     """按品类取面板。同一品类可能有多种形态，用能力特征区分。"""
     if category == "air-conditioner" and spec is not None and spec.find("ir-mode"):
         return IR_CLIMATE
+    if category == "control-panel" and spec is not None and _has_switch_service(spec):
+        return CONTROL_PANEL
     return PROFILES.get(category, GENERIC)
 
 

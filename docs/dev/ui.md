@@ -42,6 +42,18 @@
 3. **逐路判，不按设备判。** 实测示例家庭的三开单控只有左键是 1（中键是排气扇、
    右键都有线），领普三键只有中键是。用"这台设备有没有 mode 属性"当判据会错得很离谱。
 
+### 品类：中控屏也走这套布局（2026-12-17）
+
+中控屏（如 `xiaomi.controller.oh4w`）的品类是 `control-panel`，不在 `PROFILES` 里，
+但规格里带三路 `switch` 服务（实测 siid 14/15/16，左/中/右键各一路，各有 `on` + `mode`）。
+`catalog.py` 为此加了 `CONTROL_PANEL` 档案（`layout="switch"`），由 `profile_for` 在
+`category == "control-panel"` 且 `_has_switch_service(spec)`（有可写 `on` 的 `switch`
+服务）时路由过去；**不带 switch 服务的 control-panel 仍走 `GENERIC`**——否则
+`build_card` 会把 `controls` 清空、卡片成一张空壳。`_gangs` 的判据（同服务 `on` +
+`mode`、`wireless_value`、标签取虚拟子设备名）全部复用，卡片 / 详情页 / 副标题
+都跟普通多键面板一致；「隐藏转无线」样式仍只挂 `category="switch"`，中控屏菜单里
+不会出现这一项（要加的话得放宽 `CardStyle.available` 的品类判据）。
+
 ### 落地
 
 - 模型：`Gang` 多了 `mode` / `wireless_value`，判据是 `Gang.is_wireless(values)`。

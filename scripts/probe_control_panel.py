@@ -3,15 +3,16 @@
 
 背景：这台设备的规格里有 3 个 ``switch`` 服务（siid 14 / 15 / 16，分别叫
 Left / Middle / Right Switch Service），每路各有 ``on`` 与 ``mode``
-（0 = Wired And Wireless，1 = Wireless）。但它的品类是 ``control-panel``，
-``catalog.PROFILES`` 里没有这个档案，走 GENERIC 档案，卡片 / 详情页只绑出
-一个开关。
+（0 = Wired And Wireless，1 = Wireless）。它的品类是 ``control-panel``，
+2026-12-17 起 ``catalog.profile_for`` 对带 ``switch`` 服务的 control-panel
+走多键档案（``CONTROL_PANEL``，layout=switch），卡片 / 详情页按三路按键展示；
+本脚本用来只读复核真机上的服务结构、当前值与 ``build_card`` 结果。
 
 本脚本只做只读探测，不发任何写请求、不跑动作：
   * 列出拓扑里该房间的中控屏及虚拟子设备（``did.sN``，N 就是 siid）；
   * 打印规格里的 ``switch`` 服务与 ``on`` / ``mode`` 属性；
   * 可选读一次当前值（``--read``，走 ``Client.read`` → 云端 ``prop/get``）；
-  * 打印当前 ``build_card`` 的结果，对照"为什么只有一个开关"。
+  * 打印当前 ``build_card`` 的结果，对照"三路是否都收进了 gangs"。
 
 用法（项目根目录，房间名用占位示例）：
 

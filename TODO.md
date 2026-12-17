@@ -135,8 +135,17 @@
 进程 CPU，记「点第一格 → 六格全出画」的秒数；若选源栏掉帧就把 `THUMB_REFRESH_SECONDS`
 调大或改成"只更新内存、停播时才写盘"。
 
-## 最近完成（2026-11-15 ~ 12-16）
+## 最近完成（2026-11-15 ~ 12-17）
 
+- **中控屏接入多键开关布局（2026-12-17）**：家里那台 `xiaomi.controller.oh4w`
+  规格里有三路 `switch` 服务（siid 14/15/16，各有 `on` + `mode` 0 有线 / 1 无线），
+  但品类是 `control-panel`，原来走 `GENERIC` 只绑出 14.1 一个开关、`card.gangs` 为空。
+  现在 `catalog.py` 新增 `CONTROL_PANEL` 档案（`layout="switch"`），`profile_for` 只在
+  规格真的带可写 `switch` 服务时路由过去（`_has_switch_service`），其余 control-panel
+  仍回 `GENERIC`。卡片、详情页、副标题「3 路 · 全关 · 2 无线」、转无线锁定/悬停提示
+  全部复用既有 switch 通路；只读探针 `scripts/probe_control_panel.py`。
+  `verify_gang_wireless.py` 40 → **49 项**（新增中控屏档案、三路识别、无 switch 回退、
+  卡片副标题与详情页三行断言）。
 - **带猫眼的门锁接入详情页（2026-12-16）**：用户要「有摄像头属性的门锁详情页加视频播放组件，
   不论是否实时档都显示，非实时档播不了就提示；同样有录像回放」。落地范围 = **只接详情页**：
   判据用规格服务（`p2p-stream` / `video-doorbell` / `door-lock-camera`），`is_camera()` 没动，

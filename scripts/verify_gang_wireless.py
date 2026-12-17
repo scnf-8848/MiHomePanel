@@ -334,6 +334,42 @@ def main() -> int:
     check("mode 又变回 1 时重新锁住", not row1.editor.isEnabled())
     detail.deleteLater()
 
+    print("\n== 中控屏（control-panel）也走多键布局 ==")
+    cp = make_control_panel_spec()
+    cp_card = catalog.build_card(
+        cp,
+        model="xiaomi.controller.oh4w",
+        gang_names={14: "左键-中控屏", 15: "中键-中控屏", 16: "右键-中控屏"},
+    )
+    check("control-panel 带 switch 服务 → layout=switch",
+          cp_card.layout == "switch", cp_card.layout)
+    check("识别出 3 路按键（siid 14/15/16）",
+          [g.siid for g in cp_card.gangs] == [14, 15, 16],
+          str([g.siid for g in cp_card.gangs]))
+    check("标签取虚拟子设备名并去掉型号后缀",
+          [g.label for g in cp_card.gangs] == ["左键", "中键", "右键"],
+          str([g.label for g in cp_card.gangs]))
+    check("每路都能认出转无线 mode",
+          all(g.wireless_value == 1 for g in cp_card.gangs),
+          str([g.wireless_value for g in cp_card.gangs]))
+    no_sw = make_control_panel_spec(switches=0)
+    no_card = catalog.build_card(no_sw, model="xiaomi.controller.oh4w")
+    check("没有 switch 服务的 control-panel 仍走通用档案",
+          no_card.layout == "generic", no_card.layout)
+    cp_st, _ = make_state(cp, {"g1": True, "m1": 1, "g2": True, "m2": 1, "g3": False, "m3": 0})
+    cp_view = card_for(cp_st, icons, pal)
+    cp_view.resize(166, 168)
+    check("中控屏卡片副标题：3 路 · 全关 · 2 无线",
+          cp_view._subtitle() == "3 路 · 全关 · 2 无线", cp_view._subtitle())
+    cp_detail = DetailDialog(cp_st, FakeStore(cp_st), pal, icons=icons)
+    check("中控屏详情页给出 3 行按键", len(cp_detail._gang_rows) == 3,
+          str(len(cp_detail._gang_rows)))
+    check("中控屏详情页：转无线的两路锁住、有线路可操作",
+          not cp_detail._gang_rows[14].editor.isEnabled()
+          and not cp_detail._gang_rows[15].editor.isEnabled()
+          and cp_detail._gang_rows[16].editor.isEnabled())
+    cp_detail.deleteLater()
+
     print("\n== ControlRow 的 locked 语义 ==")
     row = ControlRow(spec.services[1].properties[0], "左键", pal, "#FF6900", "switch")
     check("默认在线可操作", row.editor.isEnabled())
@@ -350,6 +386,41 @@ def main() -> int:
             print(f"  - {name}")
         return 1
     return 0
+
+
+def make_control_panel_spec(switches: int = 3):
+    """中控屏（control-panel）：三路 switch 服务在 14/15/16，另带屏幕服务。"""
+    services: list[dict] = [
+        {
+            "iid": 1,
+            "type": "urn:miot-spec-v2:service:device-information:00007801:test-cp:1:0000A099",
+            "description": "Device Information",
+            "properties": [_prop(1, "manufacturer", "string", ["read"])],
+        },
+        {
+            "iid": 11,
+            "type": "urn:miot-spec-v2:service:screen:00007806:test-cp:1:0000A099",
+            "description": "Screen",
+            "properties": [_prop(3, "auto-screen-off", "bool", ["read", "write", "notify"])],
+        },
+    ]
+    for i in range(switches):
+        services.append({
+            "iid": 14 + i,
+            "type": "urn:miot-spec-v2:service:switch:0000780C:test-cp:1:0000A099",
+            "description": f"{['Left', 'Middle', 'Right'][i]} Switch Service",
+            "properties": [
+                _prop(1, "on", "bool", ["read", "write", "notify"], comment="开关"),
+                _prop(2, "mode", "uint8", ["read", "write", "notify"],
+                      comment="模式", values=WIRED_ONLY),
+            ],
+        })
+    raw = {
+        "type": "urn:miot-spec-v2:device:control-panel:0000A099:test-cp:1:0000A099",
+        "description": "test control panel",
+        "services": services,
+    }
+    return parse_raw(raw)
 
 
 def _mode_only(values) -> dict:
