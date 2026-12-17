@@ -729,11 +729,6 @@ def main() -> int:
         action="store_true",
         help="让 PyInstaller 清掉它的缓存再编（有些环境会拦批量删除，默认不开）",
     )
-    parser.add_argument(
-        "--no-shortcut",
-        action="store_true",
-        help="不刷新桌面快捷方式（默认每次打包后把桌面快捷方式固定指向 dist 里的 exe）",
-    )
     args = parser.parse_args()
 
     dist = Path(args.dist).expanduser() if args.dist else default_dist_dir()
@@ -798,32 +793,8 @@ def main() -> int:
             "\n sys.stdout / sys.stderr —— 窗口化 exe 里它们是 None，见 mihome/_stdio.py。"
         )
         return 1
-    if not args.no_shortcut:
-        refresh_desktop_shortcut(exe_path)
     log("\n可以发了：整个目录一起压缩发给别人。")
     return 0
-
-
-def refresh_desktop_shortcut(exe_path: Path) -> None:
-    """把桌面快捷方式重写为固定指向 dist 里的 exe（且不跟踪目标移动）。
-
-    为什么每次打包都写一遍：Windows 的 .lnk 会按文件 ID 跟踪被 mv 走的旧文件。
-    旧 dist 挪到 build/dist-prev-* 后，原快捷方式会在某次点击时被 Shell 改写到
-    旧包上（实际踩过：一直用着 dist-prev-018）。这里用带 ForceNoLinkTrack 的
-    lnk 覆盖它，保证桌面快捷方式永远指向 dist/MiHomePanel/MiHomePanel.exe。
-    """
-    if sys.platform != "win32":
-        return
-    try:
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        from make_shortcut import ensure_desktop_shortcut
-
-        lnk = ensure_desktop_shortcut(exe_path)
-        log(f"桌面快捷方式：{lnk} -> {exe_path}")
-    except Exception as exc:  # 快捷方式失败不该让打包失败
-        log(f"[WARN] 桌面快捷方式未刷新：{exc}")
 
 
 if __name__ == "__main__":

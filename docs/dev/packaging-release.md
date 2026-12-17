@@ -265,15 +265,6 @@ README「下载与安装」里的 `releases/tag/v<版本>` 与 `MiHomePanel-v<�
 > `SHA256SUMS`、release notes 都会没。notes 另存一份进 `docs/release-notes/`
 > （`docs/` 入库，`dist/` 在 `.gitignore` 里），要重发时不用现写。
 
-> **桌面快捷方式会被自动刷新（2026-12-17 起）**：Windows 的 `.lnk` 会按文件 ID 跟踪
-> 被 `mv` 走的旧文件——旧 `dist` 挪到 `build/dist-prev-*` 后，原快捷方式会在某次点击时
-> 被 Shell 改写到旧包上（实际踩过：一直用着 `dist-prev-018`）。所以 `build_exe.py`
-> 在自检 + 冒烟都通过后调 `scripts/make_shortcut.py` 的 `ensure_desktop_shortcut()`，
-> 把桌面的 `MiHomePanel.exe - 快捷方式.lnk` 重写为固定指向
-> `dist\MiHomePanel\MiHomePanel.exe`，并在 `LinkFlags` 里置 `ForceNoLinkTrack` /
-> `DisableLinkPathTracking`，不让 Shell 再自动改写；`--no-shortcut` 可跳过。
-> 手动刷新：`.venv\Scripts\python.exe scripts\make_shortcut.py`（`--print` 只打印）。
-
 **3. 在产物上真播一次**（自检不碰摄像头）
 
 ```powershell
